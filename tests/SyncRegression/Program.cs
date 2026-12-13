@@ -220,7 +220,7 @@ internal static class Program
             ("linked game ancestor permits sync", g => g.LinkedGameAncestor()),
             ("reparse escape rejected", g => g.RejectLink()),
             ("same-version manifest update is planned", g => g.SameVersionUpdate()),
-            ("task5 approved replacement remains unowned", g => g.Recover("approved")),
+            ("task5 approved replacement becomes owned", g => g.Recover("approved")),
             ("task5 replacement decline preserves install", g => g.Recover("declined")),
             ("task5 edited preimage rejects consent", g => g.Recover("edited")),
             ("task5 mixed bundle revision refused", g => g.MixedBundle()),
@@ -233,7 +233,9 @@ internal static class Program
         };
         foreach (var mode in new[] { "origin", "generation", "mod", "path", "prior", "next", "now-next", "missing", "final-edit", "backup-io", "state-io", "rollback-io", "cancel", "cancel-progress" })
             tests.Add(("task5 recovery " + mode, g => g.Recover(mode)));
-        foreach (var mode in new[] { "legacy", "missing-record", "managed", "non-dll", "config", "another-mod", "shared-retained", "forged-removal", "full-repair", "bundle-repair" })
+        foreach (var mode in new[] { "first-txt", "unowned-txt", "modified-owned", "managed", "bundle", "legacy", "missing-record", "another-mod", "shared-selected", "shared-missing", "duplicate", "state", "epoch", "optional-declined", "origin", "generation", "mod", "path", "prior", "next", "edited", "missing", "now-next" })
+            tests.Add(("normal sync overwrite " + mode, g => g.OverwriteConflict(mode)));
+        foreach (var mode in new[] { "config", "shared-retained", "forged-removal", "full-repair", "bundle-repair" })
             tests.Add(("task5 forbidden recovery " + mode, g => g.ForbiddenRecovery(mode)));
         foreach (var mode in new[] { "client", "bundle", "config", "missing-mod", "missing-record", "legacy" })
             tests.Add(("task5 installed-set bundle proof " + mode, g => g.BundleProof(mode)));
@@ -1948,10 +1950,10 @@ internal static class Program
                 Check(result == SyncResult.RestartRequired, "approved replacement never applied: " + progress.Error);
                 Check(copies.Length == 1 && File.ReadAllText(copies[0]) == "abc" && ReadIfPresent(First) == "new bytes"
                     && progress.Snapshot().Recovery!.Contains(copies[0]), "wrong durable original or replacement");
-                Check(ConvoyState.Load().Mods.Single().Files.Single().Owned == false, "replacement adopted ownership");
+                Check(ConvoyState.Load().Mods.Single().Files.Single().Owned == true, "approved replacement did not acquire ownership");
                 _server.ExpectObjects(Sha("new bytes"));
                 _server.Publish();
-                Check(Run() == SyncResult.UpToDate && ReadIfPresent(First) == "new bytes" && File.ReadAllText(copies[0]) == "abc", "uninstall removed an unowned replacement or recovery copy");
+                Check(Run() == SyncResult.RestartRequired && ReadIfPresent(First) == null && File.ReadAllText(copies[0]) == "abc", "uninstall failed to remove approved replacement or removed recovery copy");
                 return;
             }
             var retained = stateFailure || mode == "final-edit";
@@ -1968,6 +1970,100 @@ internal static class Program
             }
             if (mode == "backup-io") Check(progress.Error!.Contains("Could not back up"), "real backup I/O failure not surfaced");
             _server.ExpectObjects(stateFailure ? new[] { Sha("new bytes"), Sha("new DLL") } : retained || cancelled || mode == "backup-io" ? new[] { Sha("new bytes") } : Array.Empty<string>());
+        }
+
+        public void OverwriteConflict(string mode)
+        {
+            Fresh();
+            var path = mode == "managed" ? Managed : mode == "bundle" ? Bundle : "BepInEx/plugins/fixture/data.txt";
+            var shared = mode.StartsWith("shared-", StringComparison.Ordinal);
+            var optional = mode == "optional-declined";
+            new ConvoyState { ServerUrl = _server.Url, EnabledGroups = { "optional" } }.Save();
+            var owner = mode == "another-mod" ? Id + 1 : Id;
+            var old = new ManifestMod { Id = owner, Optional = optional }.Add(path, "old bytes");
+            if (mode == "modified-owned")
+            {
+                _server.Publish(old);
+                Check(Run() == SyncResult.RestartRequired, "owned fixture not installed");
+                Write(path, "local bytes");
+            }
+            else
+            {
+                Write(path, "local bytes");
+                if (mode != "first-txt")
+                {
+                    _server.Publish(new ManifestMod { Id = owner, Optional = optional }.Add(path, "local bytes"));
+                    Check(Run() == SyncResult.UpToDate, "matching fixture not reused");
+                    Check(ConvoyState.Load().Mods.Single().Files.Single().Owned == false, "matching file adopted");
+                }
+            }
+            if (mode == "legacy" || mode == "missing-record")
+            {
+                var saved = ConvoyState.Load();
+                if (mode == "missing-record") saved.Mods.Single().Files.Clear();
+                else saved.Mods.Single().Files.Single().Length = null;
+                saved.Save();
+            }
+            var next = new ManifestMod { Id = Id, Version = "replacement", Optional = optional }.Add(path, "new bytes");
+            if (shared) _server.Publish(next, new ManifestMod { Id = Id + 1 }.Add(path, "new bytes"));
+            else _server.Publish(next);
+            var plan = Plan();
+            Check(plan.Replacements.Count == (shared ? 2 : 1), "ownership conflict not offered for review");
+            foreach (var candidate in plan.Replacements)
+                Check(candidate.Path == path && (candidate.ModId == Id || shared && candidate.ModId == Id + 1)
+                    && candidate.PriorXxh3_128 == Sha("local bytes") && candidate.NextXxh3_128 == Sha("new bytes"), "wrong conflict identity");
+            var before = ReadState();
+            Check(Run(plan) == SyncResult.Failed && ReadState() == before && ReadIfPresent(path) == "local bytes"
+                && RecoveryCopies().Length == 0, "empty consent mutated install");
+            _server.ExpectObjects();
+            var grants = plan.Replacements.ToList();
+            var exact = grants[0];
+            grants[0] = new ReplacementConsent(mode == "origin" ? "http://127.0.0.1:1" : exact.Origin,
+                mode == "generation" ? Sha("old generation") : exact.Generation, mode == "mod" ? Id + 99 : exact.ModId,
+                mode == "path" ? path.ToUpperInvariant() : path, mode == "prior" ? Sha("wrong prior") : exact.PriorXxh3_128,
+                mode == "next" ? Sha("wrong next") : exact.NextXxh3_128);
+            if (mode == "edited") Write(path, "edited bytes");
+            if (mode == "missing") File.Delete(Path.Combine(_root, path));
+            if (mode == "now-next") Write(path, "new bytes");
+            var observed = ReadIfPresent(path);
+            if (mode == "shared-missing") grants.RemoveAt(1);
+            if (mode == "duplicate") grants.Add(grants[0]);
+            if (mode == "state")
+            {
+                var saved = ConvoyState.Load();
+                saved.SkippedMods.Add(Id + 99);
+                saved.Save();
+                before = ReadState();
+            }
+            if (mode == "epoch")
+            {
+                var epoch = Path.Combine(_root, "BepInEx/config/Convoy/transfer-v2/root.lock");
+                File.WriteAllText(epoch, Guid.NewGuid().ToString("N"));
+            }
+            var ids = optional ? new List<long>() : shared ? new List<long> { Id, Id + 1 } : new List<long> { Id };
+            var result = _engine.ExecuteSync(plan, ids, new HashSet<long>(), grants);
+            if (mode == "shared-missing" || mode == "duplicate" || mode == "state" || mode == "epoch" || optional
+                || new[] { "origin", "generation", "mod", "path", "prior", "next", "edited", "missing", "now-next" }.Contains(mode))
+            {
+                Check(result == SyncResult.Failed && ReadState() == before && ReadIfPresent(path) == observed
+                    && RecoveryCopies().Length == 0, "stale/surplus/incomplete approval mutated install");
+                _server.ExpectObjects();
+                return;
+            }
+            var applied = mode == "bundle" ? SyncResult.Applied : SyncResult.RestartRequired;
+            Check(result == applied && ReadIfPresent(path) == "new bytes", "approved conflict not applied: " + result);
+            Check(ConvoyState.Load().Mods.SelectMany(m => m.Files).Where(f => f.Path == path).All(f => f.Owned == true), "approved write not owned by all contributors");
+            Check(RecoveryCopies().Length == 1 && File.ReadAllText(RecoveryCopies()[0]) == "local bytes", "original backup missing");
+            _server.ExpectObjects(Sha("new bytes"));
+            next = new ManifestMod { Id = Id, Version = "next" }.Add(path, "later bytes");
+            if (shared) _server.Publish(next, new ManifestMod { Id = Id + 1, Version = "next" }.Add(path, "later bytes"));
+            else _server.Publish(next);
+            plan = Plan();
+            Check(plan.Replacements.Count == 0 && Run(plan) == applied && ReadIfPresent(path) == "later bytes", "owned update required renewed consent");
+            _server.ExpectObjects(Sha("later bytes"));
+            _server.Publish();
+            Check(Run() == applied && ReadIfPresent(path) == null && RecoveryCopies().Length == 1, "owned removal failed or deleted backup");
+            _server.ExpectObjects();
         }
 
         public void ForbiddenRecovery(string mode)

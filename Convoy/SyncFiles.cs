@@ -131,6 +131,12 @@ namespace Convoy
         internal SyncProgress? Progress { private get; set; }
         internal CancellationToken Cancel { private get; set; }
 
+        internal bool RequiresReplacement(DeliveryAsset incoming, DeliveryAsset? actual)
+        {
+            if (actual == null || actual.Same(incoming) || Configuration(incoming.Path)) return false;
+            return !_old.TryGetValue(incoming.Path, out var old) || !Owns(old) || !StoredMatches(actual, old);
+        }
+
         internal void Preflight(Dictionary<string, DeliveryAsset> incoming, IEnumerable<ModFileState> retained,
             IEnumerable<ModFileState> removed) => PreflightWithConsent(incoming, retained, removed, null, false);
 
@@ -206,16 +212,18 @@ namespace Convoy
                     if (file.Path != pair.Key || (!preserveConfig && (!StoredMatches(pair.Value, file)
                         || (exists && !matches && !verifiedRepair))))
                         throw new InvalidOperationException("Incoming asset conflicts with a retained mod: " + pair.Key);
-                if (exists && !matches && !preserveConfig && !verifiedRepair && (!owned || !oldMatches))
+                var replaced = false;
+                if (!verifiedRepair && RequiresReplacement(pair.Value, actual))
                 {
                     if (kept.Contains(pair.Key) || approved?.Invoke(pair.Value, actual!) != true)
                         throw new InvalidOperationException("Local file ownership conflict: " + pair.Key);
                     _recovery.Add(pair.Key, RecoveryDirectory + "/" + Guid.NewGuid().ToString("N") + ".dll");
+                    replaced = true;
                 }
                 if (repair && !exists && old != null && !owned && !Configuration(pair.Key))
                     throw new InvalidOperationException("Missing unowned file; restore it or use normal sync: " + pair.Key);
                 // Existing configurations are user-controlled, even if previously tracked.
-                _ownership[pair.Key] = !Configuration(pair.Key) && (!exists ? !kept[pair.Key].Any(f => !Owns(f)) : owned && (oldMatches || verifiedRepair));
+                _ownership[pair.Key] = !Configuration(pair.Key) && (!exists ? !kept[pair.Key].Any(f => !Owns(f)) : replaced || owned && (oldMatches || verifiedRepair));
                 if (!preserveConfig)
                 {
                     _verified.Add(pair.Key);

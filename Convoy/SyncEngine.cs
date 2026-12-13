@@ -161,17 +161,11 @@ namespace Convoy
         }
 
         // A grant only describes a particular preimage; authority is derived again from the locked snapshot.
-        private static ReplacementConsent? Candidate(DeliveryManifest catalog, ModState? previous, CatalogMod mod,
-            DeliveryAsset asset, DeliveryAsset? actual, string nextIdentity)
+        private static ReplacementConsent? Candidate(DeliveryManifest catalog, CatalogMod mod, DeliveryAsset asset,
+            DeliveryAsset? actual, SyncFiles files)
         {
-            if (previous == null || !DeliveryManifest.Hex(previous.Manifest ?? "", 32)
-                || (previous.Version == mod.Version && previous.Manifest == nextIdentity)
-                || actual == null || actual.Same(asset) || !asset.Path.StartsWith("BepInEx/plugins/", StringComparison.Ordinal)
-                || !asset.Path.EndsWith(".dll", StringComparison.Ordinal)) return null;
-            var prior = previous.Files.SingleOrDefault(f => f.Path == asset.Path);
-            if (prior?.Owned != false || prior.Sha256 != null || prior.Length != actual.Length || prior.Hash != actual.Xxh3_128)
-                return null;
-            return new ReplacementConsent(OriginName(catalog.Origin), catalog.Generation, mod.Id, asset.Path, actual.Xxh3_128, asset.Xxh3_128);
+            if (!files.RequiresReplacement(asset, actual)) return null;
+            return new ReplacementConsent(OriginName(catalog.Origin), catalog.Generation, mod.Id, asset.Path, actual!.Xxh3_128, asset.Xxh3_128);
         }
 
         private static bool ExactInventory(ModState installed, CatalogMod published, bool ignoreConfiguration = false)
@@ -228,15 +222,12 @@ namespace Convoy
                         || mod.Assets.Any(a => !File.Exists(files.Resolve(a.Path))))
                     {
                         plan.Updates.Add(row);
-                        var candidates = existing.Files.Where(f => f.Owned == false && DeliveryManifest.Hex(f.Hash, 32) && f.Sha256 == null)
-                            .ToLookup(f => f.Path, StringComparer.Ordinal);
-                        foreach (var asset in mod.Files.Where(a => a.Path.StartsWith("BepInEx/plugins/", StringComparison.Ordinal)
-                            && a.Path.EndsWith(".dll", StringComparison.Ordinal) && candidates.Contains(a.Path)
-                            && candidates[a.Path].Any(f => f.Hash != a.Xxh3_128)))
-                        {
-                            var replacement = Candidate(catalog, existing, mod, asset, files.Observe(asset.Path), nextIdentity!);
-                            if (replacement != null) replacements.Add(replacement);
-                        }
+                    }
+                    else continue;
+                    foreach (var asset in mod.Assets.Where(a => !SyncFiles.Configuration(a.Path)))
+                    {
+                        var replacement = Candidate(catalog, mod, asset, files.Observe(asset.Path), files);
+                        if (replacement != null) replacements.Add(replacement);
                     }
                 }
             plan.Replacements = replacements.AsReadOnly();
@@ -529,8 +520,7 @@ namespace Convoy
             var used = new HashSet<ReplacementConsent>();
             bool Approved(DeliveryAsset asset, DeliveryAsset actual) => !repair && contributors[asset.Path].All(mod =>
             {
-                installed.TryGetValue(mod.Id, out var previous);
-                var expected = Candidate(catalog, previous, mod, asset, actual, identities[mod.Id]);
+                var expected = Candidate(catalog, mod, asset, actual, transaction);
                 if (expected == null) return false;
                 var grant = consents.FirstOrDefault(item => item.Matches(expected));
                 return grant != null && used.Add(grant);
