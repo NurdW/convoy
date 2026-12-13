@@ -9,6 +9,7 @@ using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
+using System.Linq.Expressions;
 
 using System.Text;
 using System.Threading;
@@ -33,6 +34,96 @@ internal static class Program
     private const string LargeDigest = "8c5a2179ae9f1c910939aaa27d431ff2";
     private const int LargeLength = 64 * 1024 * 1024;
 
+    private static object? ConfirmationPolicy(string name, params object[] args)
+    {
+        var method = typeof(ConvoyPlugin).GetMethod(name, BindingFlags.Static | BindingFlags.NonPublic);
+        Check(method != null, "missing pure confirmation policy: " + name);
+        return method!.Invoke(null, args);
+    }
+
+    private static ReplacementConsent ConfirmationCandidate() =>
+        new ReplacementConsent("http://localhost:9190", "generation", Id, First, "prior", "next");
+
+    private static void ConfirmationSelection(string mode)
+    {
+        var plan = new SyncPlan();
+        var mod = new PlannedMod { Id = Id, IsRequired = mode != "optional" };
+        (mode == "update" ? plan.Updates : plan.Installs).Add(mod);
+        var selected = new Dictionary<long, bool> { [Id] = false };
+        var candidate = ConfirmationCandidate();
+        var required = new HashSet<long>(plan.Installs.Concat(plan.Updates).Where(m => m.IsRequired).Select(m => m.Id));
+        bool Active() => (bool)ConfirmationPolicy("ReplacementSelectedFromRequired", required, selected, candidate)!;
+        Check(Active() == (mode != "optional"), "required install/update must require consent; unchecked optional must not");
+        if (mode != "optional")
+        {
+            Check(ConfirmationPolicy("BuildReplacementGrants", new[] { candidate },
+                new HashSet<ReplacementConsent>(), new HashSet<ReplacementConsent>()) == null,
+                "required conflict admitted without approval");
+            return;
+        }
+        selected[Id] = true;
+        Check(Active(), "checked optional conflict not selected");
+        selected[Id] = false;
+        Check(!Active(), "declined optional conflict still selected");
+        selected[Id] = true;
+        Check(Active(), "reselected optional conflict not selected");
+        var grants = ConfirmationPolicy("BuildReplacementGrants", new[] { candidate },
+            new HashSet<ReplacementConsent>(), new HashSet<ReplacementConsent> { candidate });
+        Check(grants == null, "optional reselection or backup toggle granted overwrite approval");
+        var declined = (ReplacementConsent[])ConfirmationPolicy("BuildReplacementGrants", Array.Empty<ReplacementConsent>(),
+            new HashSet<ReplacementConsent>(), new HashSet<ReplacementConsent> { candidate })!;
+        Check(declined.Length == 0, "declined optional conflict blocked unrelated work");
+    }
+
+    private static void ConfirmationGrants()
+    {
+        var candidate = ConfirmationCandidate();
+        var approved = new HashSet<ReplacementConsent>();
+        var withoutBackup = new HashSet<ReplacementConsent> { candidate };
+        Check(ConfirmationPolicy("BuildReplacementGrants", new[] { candidate }, approved, withoutBackup) == null,
+            "backup-off granted approval");
+        approved.Add(candidate);
+        foreach (var keep in new[] { false, true })
+        {
+            if (keep) withoutBackup.Clear();
+            var grants = (ReplacementConsent[])ConfirmationPolicy("BuildReplacementGrants", new[] { candidate }, approved, withoutBackup)!;
+            Check(grants.Length == 1, "wrong grant count");
+            var grant = grants[0];
+            Check(grant.Origin == "http://localhost:9190" && grant.Generation == "generation" && grant.ModId == Id
+                && grant.Path == First && grant.PriorXxh3_128 == "prior" && grant.NextXxh3_128 == "next"
+                && grant.KeepBackup == keep, "submitted grant lost identity or backup preference");
+            withoutBackup.Clear();
+            Check(grant.KeepBackup == keep && candidate.KeepBackup, "submitted choice or candidate mutated");
+        }
+        var unapproved = new ReplacementConsent("http://localhost:9190", "generation", Id + 1, First, "prior", "next");
+        Check(ConfirmationPolicy("BuildReplacementGrants", new[] { candidate, unapproved }, approved, withoutBackup) == null,
+            "partially approved shared contributors admitted");
+    }
+
+    private static void RecoveryCopyPolicy()
+    {
+        var method = typeof(ConvoyPanel).GetMethod("RecoveryToCopy", BindingFlags.Static | BindingFlags.NonPublic);
+        Check(method != null, "missing status recovery copy policy");
+        Check(method!.Invoke(null, new object?[] { null }) == null && method.Invoke(null, new object?[] { "" }) == null,
+            "empty recovery enabled copying");
+        const string recovery = "Original file backups: bundle → backup1; plugin → backup2";
+        Check((string?)method.Invoke(null, new object?[] { recovery }) == recovery, "copy omitted recovery mappings");
+    }
+
+    private static void ConfirmationReset()
+    {
+        var candidate = ConfirmationCandidate();
+        var approved = new HashSet<ReplacementConsent> { candidate };
+        var withoutBackup = new HashSet<ReplacementConsent> { candidate };
+        ConfirmationPolicy("ResetReplacementChoices", approved, withoutBackup);
+        Check(approved.Count == 0 && withoutBackup.Count == 0, "fresh plan retained approval or backup-off choice");
+        Check(ConfirmationPolicy("BuildReplacementGrants", new[] { candidate }, approved, withoutBackup) == null,
+            "fresh plan inherited overwrite approval");
+        approved.Add(candidate);
+        var grants = (ReplacementConsent[])ConfirmationPolicy("BuildReplacementGrants", new[] { candidate }, approved, withoutBackup)!;
+        Check(grants.Single().KeepBackup, "fresh plan did not restore default-on backup");
+    }
+
     private static int Main()
     {
         var childRoot = Environment.GetEnvironmentVariable("CONVOY_CHILD_ROOT");
@@ -42,6 +133,32 @@ internal static class Program
         handler.GetField("SessionId")!.SetValue(null, "convoy-regression-fixture");
         var tests = new List<(string Name, Action<GameFixture> Run)>
         {
+            ("replay old consent through unchanged plan", g => g.ReplayOldConsent()),
+            ("duplicate consent backup choices rejected", g => g.DuplicateBackupConsent()),
+            ("missing sibling permits offered overwrite", g => g.MissingSiblingConsent()),
+            ("excluded migration owned", g => g.ExcludedMigration("owned", true)),
+            ("excluded migration unowned", g => g.ExcludedMigration("unowned", true)),
+            ("excluded migration modified", g => g.ExcludedMigration("modified", true)),
+            ("excluded migration no contributor", g => g.ExcludedMigration("owned", false)),
+            ("excluded migration no contributor unowned", g => g.ExcludedMigration("unowned", false)),
+            ("excluded migration no contributor modified", g => g.ExcludedMigration("modified", false)),
+            ("excluded orphan with surviving old record", g => g.ExcludedOrphanSurvivor()),
+            ("excluded last advertiser drops owned", g => g.ExcludedLastAdvertiserDrops("owned")),
+            ("excluded last advertiser drops unowned", g => g.ExcludedLastAdvertiserDrops("unowned")),
+            ("excluded last advertiser drops modified", g => g.ExcludedLastAdvertiserDrops("modified")),
+            ("excluded orphan does not scan unchanged sibling", g => g.ExcludedLastAdvertiserDrops("owned", true)),
+            ("excluded last advertiser drops during update", g => g.ExcludedLastAdvertiserDrops("owned", false, true)),
+            ("excluded surviving shared advertiser keeps evidence", g => g.ExcludedSharedAdvertiser()),
+            ("excluded migration deterministic lineage", g => g.ExcludedLineage("order")),
+            ("excluded migration survivor lineage", g => g.ExcludedLineage("survivor")),
+            ("excluded migration proof priority", g => g.ExcludedLineage("proof")),
+            ("excluded migration legacy priority", g => g.ExcludedLineage("legacy")),
+            ("status recovery copy policy", g => RecoveryCopyPolicy()),
+            ("confirmation required install consent", g => ConfirmationSelection("install")),
+            ("confirmation required update consent", g => ConfirmationSelection("update")),
+            ("confirmation optional selection consent", g => ConfirmationSelection("optional")),
+            ("confirmation independent backup grants", g => ConfirmationGrants()),
+            ("confirmation fresh plan resets choices", g => ConfirmationReset()),
             ("verification missing file late arrival", g => g.VerificationLateArrival()),
             ("verification retained config history", g => g.VerificationConfigHistory(false)),
             ("verification legacy config history", g => g.VerificationConfigHistory(true)),
@@ -144,7 +261,7 @@ internal static class Program
             ("v3 automatic legacy baseline retains unowned evidence", g => g.AutomaticLegacy(false)),
             ("v3 automatic legacy baseline accepts differing current bytes", g => g.AutomaticLegacy(true, "different")),
             ("v3 automatic legacy baseline accepts missing files", g => g.AutomaticLegacy(true, "missing")),
-            ("v3 automatic legacy baseline accepts excluded files", g => g.AutomaticLegacy(true, "excluded")),
+            ("v3 automatic legacy baseline preserves excluded evidence", g => g.AutomaticLegacy(true, "excluded")),
             ("v3 automatic legacy baseline accepts removed mods", g => g.AutomaticLegacy(true, "removed")),
             ("v3 automatic legacy baseline accepts disabled mods", g => g.AutomaticLegacy(true, "disabled")),
             ("v3 automatic legacy baseline accepts skipped mods", g => g.AutomaticLegacy(true, "skipped")),
@@ -220,7 +337,8 @@ internal static class Program
             ("linked game ancestor permits sync", g => g.LinkedGameAncestor()),
             ("reparse escape rejected", g => g.RejectLink()),
             ("same-version manifest update is planned", g => g.SameVersionUpdate()),
-            ("task5 approved replacement remains unowned", g => g.Recover("approved")),
+            ("task5 approved replacement becomes owned", g => g.Recover("approved")),
+            ("task2 mixed-path backup-off original recheck", g => g.MixedPathBackupOffMutation()),
             ("task5 replacement decline preserves install", g => g.Recover("declined")),
             ("task5 edited preimage rejects consent", g => g.Recover("edited")),
             ("task5 mixed bundle revision refused", g => g.MixedBundle()),
@@ -231,15 +349,23 @@ internal static class Program
             ("complete bundle redownload", g => g.Repair(true, false)),
             ("complete full redownload", g => g.Repair(false, false)),
         };
-        foreach (var mode in new[] { "origin", "generation", "mod", "path", "prior", "next", "now-next", "missing", "final-edit", "backup-io", "state-io", "rollback-io", "cancel", "cancel-progress" })
+        foreach (var mode in new[] { "origin", "generation", "mod", "path", "prior", "next", "now-next", "missing", "final-edit", "final-edit-no-backup", "backup-io", "backup-io-no-backup", "state-io", "state-io-no-backup", "rollback-io", "rollback-io-no-backup", "cancel", "cancel-progress", "cancel-no-backup", "approved-no-backup" })
             tests.Add(("task5 recovery " + mode, g => g.Recover(mode)));
-        foreach (var mode in new[] { "legacy", "missing-record", "managed", "non-dll", "config", "another-mod", "shared-retained", "forged-removal", "full-repair", "bundle-repair" })
+        foreach (var mode in new[] { "first-txt", "unowned-txt", "modified-owned", "managed", "bundle", "legacy", "missing-record", "another-mod", "shared-selected", "shared-missing", "shared-mixed-backup", "shared-mixed-backup-reverse", "shared-all-off", "duplicate", "state", "epoch", "optional-declined", "origin", "generation", "mod", "path", "prior", "next", "edited", "missing", "now-next" })
+            tests.Add(("normal sync overwrite " + mode, g => g.OverwriteConflict(mode)));
+        foreach (var mode in new[] { "owned", "unowned", "untracked", "missing", "legacy", "bundle" })
+            tests.Add(("excluded inventory overlap " + mode, g => g.ExcludedOverlap(mode)));
+        foreach (var mode in new[] { "owned", "unowned", "untracked" })
+            tests.Add(("uppercase configuration protected " + mode, g => g.UppercaseConfiguration(mode)));
+        foreach (var mode in new[] { "owned", "unowned", "modified" })
+            tests.Add(("removed exclusion retires absent asset " + mode, g => g.ExclusionRetirement(mode)));
+        foreach (var mode in new[] { "config", "shared-retained", "forged-removal", "full-repair", "bundle-repair" })
             tests.Add(("task5 forbidden recovery " + mode, g => g.ForbiddenRecovery(mode)));
         foreach (var mode in new[] { "client", "bundle", "config", "missing-mod", "missing-record", "legacy" })
             tests.Add(("task5 installed-set bundle proof " + mode, g => g.BundleProof(mode)));
         foreach (var bundlesOnly in new[] { false, true })
             tests.Add(("task5 force matching unowned " + bundlesOnly, g => g.ForceUnowned(bundlesOnly)));
-        foreach (var mode in new[] { "volume", "original-bytes", "final-304" })
+        foreach (var mode in new[] { "volume", "original-bytes", "final-304", "original-bytes-no-backup", "final-304-no-backup" })
             tests.Add(("task5 recovery admission " + mode, g => g.RecoveryAdmission(mode)));
         tests.Add(("task5 full repair resumes partial and preserves unrelated staging", g => g.RepairResume()));
         foreach (var bundlesOnly in new[] { false, true })
@@ -256,6 +382,8 @@ internal static class Program
         tests.Add(("v2 staged same-length drift cannot change installed bytes", g => g.StagedDrift("bad bytes")));
         tests.Add(("Wave republish during recovery replan", g => g.PostHashAdmission(true)));
         tests.Add(("Wave capacity drop during recovery", g => g.PostHashAdmission(false)));
+        tests.Add(("Wave republish without retained backup replan", g => g.PostHashAdmissionNoBackup(true)));
+        tests.Add(("Wave capacity drop without retained backup", g => g.PostHashAdmissionNoBackup(false)));
         tests.Add(("r1 task5 bundle panel dispatch preserves dirty delta", g => g.DirtyBundleDispatch()));
         var live = Environment.GetEnvironmentVariable("CONVOY_PUBLISHER_URL");
         if (!string.IsNullOrEmpty(live))
@@ -649,9 +777,11 @@ internal static class Program
                     new ModFileState { Path = First, Owned = owned, Hash = "0123456789abcdef", Sha256 = new string('a', 64), Length = 3 } } });
             _state.Save();
             var progress = new SyncProgress();
+            var before = ReadState();
             var plan = _engine.PlanSync(progress)!;
             var saved = ConvoyState.Load();
-            Check(saved.Mods.SelectMany(m => m.Files).All(f => f.Owned == owned && f.Sha256 == null
+            if (mode == "excluded") Check(ReadState() == before, "excluded legacy evidence was rebaselined");
+            else Check(saved.Mods.SelectMany(m => m.Files).All(f => f.Owned == owned && f.Sha256 == null
                 && f.Hash == (mode == "missing" ? "" : Hash(bytes))
                 && f.Length == (mode == "missing" ? (long?)null : Encoding.UTF8.GetByteCount(bytes))
                 && f.Legacy?.Hash == "0123456789abcdef" && f.Legacy.Sha256 == new string('a', 64)
@@ -1878,8 +2008,59 @@ internal static class Program
         private static extern int chmod(string path, uint mode);
 
         private string RecoveryDir => Path.Combine(Path.GetDirectoryName(StateFile)!, "recovery");
-        private string[] RecoveryCopies() => Directory.Exists(RecoveryDir) ? Directory.GetFiles(RecoveryDir, "*.dll") : Array.Empty<string>();
+        private string[] RecoveryCopies() => Directory.Exists(RecoveryDir) ? Directory.GetFiles(RecoveryDir, "*", SearchOption.TopDirectoryOnly) : Array.Empty<string>();
         private const string NewDirectoryAsset = "BepInEx/plugins/new-directory/nested/new.dll";
+
+        public void MixedPathBackupOffMutation()
+        {
+            Fresh();
+            const string retainedPath = "BepInEx/plugins/fixture/retained.dll";
+            const string noBackupPath = "BepInEx/plugins/fixture/no-backup.txt";
+            const string originalRetained = "retained original";
+            const string originalNoBackup = "no-backup old!";
+            const string incoming = "replacement data";
+            Write(retainedPath, originalRetained);
+            Write(noBackupPath, originalNoBackup);
+            _server.Publish(new ManifestMod { Id = Id }.Add(retainedPath, originalRetained).Add(noBackupPath, originalNoBackup));
+            Check(Run() == SyncResult.UpToDate, "mixed-path setup was not reused");
+            var target = Path.Combine(_root, noBackupPath);
+            File.SetLastWriteTimeUtc(target, new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+            var modified = File.GetLastWriteTimeUtc(target);
+            var created = File.GetCreationTimeUtc(target);
+            _server.Publish(new ManifestMod { Id = Id, Version = "replacement" }
+                .Add(retainedPath, incoming).Add(noBackupPath, incoming));
+            var plan = Plan();
+            Check(plan.Replacements.Count == 2, "mixed-path conflicts were not both offered");
+            var retainedGrant = plan.Replacements.Single(c => c.Path == retainedPath);
+            var noBackupGrant = plan.Replacements.Single(c => c.Path == noBackupPath);
+            var grants = new[] {
+                new ReplacementConsent(retainedGrant.Origin, retainedGrant.Generation, retainedGrant.ModId,
+                    retainedGrant.Path, retainedGrant.PriorXxh3_128, retainedGrant.NextXxh3_128, true),
+                new ReplacementConsent(noBackupGrant.Origin, noBackupGrant.Generation, noBackupGrant.ModId,
+                    noBackupGrant.Path, noBackupGrant.PriorXxh3_128, noBackupGrant.NextXxh3_128, false)
+            };
+            var changed = false;
+            var progress = new SyncProgress();
+            SetObserver(progress, "LocalHashChunk", (Action<string>)(path =>
+            {
+                if (changed || !path.StartsWith("BepInEx/config/Convoy/recovery/", StringComparison.Ordinal)) return;
+                changed = true;
+                File.WriteAllText(target, "same length!!!");
+                File.SetLastWriteTimeUtc(target, modified);
+                File.SetCreationTimeUtc(target, created);
+            }));
+            var before = ReadState();
+            var result = _engine.ExecuteSync(plan, new List<long> { Id }, new HashSet<long>(), grants, progress);
+            Check(changed && result == SyncResult.Failed && progress.Error!.Contains(noBackupPath),
+                "mixed-path backup-off mutation was not rejected by the content recheck");
+            Check(ReadState() == before && ReadIfPresent(retainedPath) == originalRetained
+                && ReadIfPresent(noBackupPath) == "same length!!!", "mixed-path mutation reached live/state commit");
+            Check(RecoveryCopies().Length == 1 && File.ReadAllText(RecoveryCopies()[0]) == originalRetained,
+                "requested retained backup was not preserved after rejection");
+            Check(File.ReadAllText(target) == "same length!!!" && File.GetLastWriteTimeUtc(target) == modified
+                && File.GetCreationTimeUtc(target) == created, "mutation fixture did not restore timestamps");
+            _server.ExpectObjects(Sha(incoming));
+        }
 
         public void Recover(string mode)
         {
@@ -1890,7 +2071,8 @@ internal static class Program
             Check(ConvoyState.Load().Mods.Single().Files.Single().Owned == false, "reuse adopted ownership");
             _server.ExpectObjects();
             var mod = new ManifestMod { Id = Id, Version = "replacement" }.Add(First, "new bytes");
-            var stateFailure = mode == "state-io" || mode == "rollback-io";
+            var backupOff = mode.EndsWith("-no-backup", StringComparison.Ordinal) || mode == "approved-no-backup";
+            var stateFailure = mode == "state-io" || mode == "state-io-no-backup" || mode == "rollback-io" || mode == "rollback-io-no-backup";
             if (stateFailure) mod.Add(NewDirectoryAsset, "new DLL");
             _server.Publish(mod);
             var plan = Plan();
@@ -1899,20 +2081,21 @@ internal static class Program
             var grant = new ReplacementConsent(mode == "origin" ? "http://127.0.0.1:1" : exactly.Origin,
                 mode == "generation" ? Sha("old generation") : exactly.Generation, mode == "mod" ? Id + 1 : Id,
                 mode == "path" ? First.ToUpperInvariant() : First, mode == "prior" ? Sha("wrong prior") : exactly.PriorXxh3_128,
-                mode == "next" ? Sha("wrong next") : exactly.NextXxh3_128);
+                mode == "next" ? Sha("wrong next") : exactly.NextXxh3_128, !backupOff);
             var progress = new SyncProgress();
             using var cancel = new CancellationTokenSource();
             var cancelled = mode.StartsWith("cancel", StringComparison.Ordinal);
             if (mode == "edited") Write(First, "edited");
             if (mode == "now-next") Write(First, "new bytes");
             if (mode == "missing") File.Delete(Path.Combine(_root, First));
-            if (mode == "final-edit" || cancelled)
+            if (mode == "final-edit" || mode == "final-edit-no-backup" || cancelled)
                 _server.Conditional = () =>
                 {
-                    if (mode == "final-edit" && RecoveryCopies().Length == 1) Write(First, "edited");
+                    if ((mode == "final-edit" && RecoveryCopies().Length == 1)
+                        || (mode == "final-edit-no-backup" && RecoveryCopies().Length == 0)) Write(First, "edited");
                     if (cancelled && RecoveryCopies().Length == 0) cancel.Cancel();
                 };
-            if (mode == "backup-io")
+            if (mode == "backup-io" || mode == "backup-io-no-backup")
             {
                 Directory.CreateDirectory(RecoveryDir);
                 Check(chmod(RecoveryDir, 320) == 0, "could not make backup destination read-only"); // 0500
@@ -1922,9 +2105,9 @@ internal static class Program
             if (stateFailure) SetObserver(progress, "BeforeStateSave", (Action)(() =>
             {
                 saveReached = ReadIfPresent(First) == "new bytes" && ReadIfPresent(NewDirectoryAsset) == "new DLL"
-                    && RecoveryCopies().Length == 1;
+                    && RecoveryCopies().Length == (backupOff ? 0 : 1);
                 Check(!progress.TryCancel(), "cancel was accepted during live apply");
-                if (mode == "rollback-io")
+                if (mode == "rollback-io" || mode == "rollback-io-no-backup")
                 {
                     File.Delete(Path.Combine(_root, First));
                     Directory.CreateDirectory(Path.Combine(_root, First));
@@ -1939,35 +2122,439 @@ internal static class Program
             }
             finally
             {
-                if (mode == "backup-io") chmod(RecoveryDir, 448); // 0700
+                if (mode == "backup-io" || mode == "backup-io-no-backup") chmod(RecoveryDir, 448); // 0700
                 if (stateFailure) chmod(stateDir, 448);
             }
             var copies = RecoveryCopies();
-            if (mode == "approved")
+            if (mode == "approved" || mode == "approved-no-backup" || mode == "backup-io-no-backup")
             {
                 Check(result == SyncResult.RestartRequired, "approved replacement never applied: " + progress.Error);
-                Check(copies.Length == 1 && File.ReadAllText(copies[0]) == "abc" && ReadIfPresent(First) == "new bytes"
-                    && progress.Snapshot().Recovery!.Contains(copies[0]), "wrong durable original or replacement");
-                Check(ConvoyState.Load().Mods.Single().Files.Single().Owned == false, "replacement adopted ownership");
+                Check(copies.Length == (backupOff ? 0 : 1) && ReadIfPresent(First) == "new bytes"
+                    && (backupOff || (Path.GetExtension(copies[0]) == ".dll" && File.ReadAllText(copies[0]) == "abc"
+                    && progress.Snapshot().Recovery!.Contains(copies[0]))), "wrong durable original or replacement");
+                if (backupOff) Check(progress.Snapshot().Recovery == null, "backup-off success reported a recovery notice");
+                Check(ConvoyState.Load().Mods.Single().Files.Single().Owned == true, "approved replacement did not acquire ownership");
                 _server.ExpectObjects(Sha("new bytes"));
                 _server.Publish();
-                Check(Run() == SyncResult.UpToDate && ReadIfPresent(First) == "new bytes" && File.ReadAllText(copies[0]) == "abc", "uninstall removed an unowned replacement or recovery copy");
+                Check(Run() == SyncResult.RestartRequired && ReadIfPresent(First) == null
+                    && (backupOff || File.ReadAllText(copies[0]) == "abc"), "uninstall failed to remove approved replacement or removed recovery copy");
                 return;
             }
-            var retained = stateFailure || mode == "final-edit";
+            var retained = !backupOff && (stateFailure || mode == "final-edit");
             Check(result == (cancelled ? SyncResult.Cancelled : SyncResult.Failed) && ReadState() == previous
                 && copies.Length == (retained ? 1 : 0), "unapproved/failed replacement changed state or made wrong backup: " + progress.Error);
-            var expect = mode == "edited" || mode == "final-edit" ? "edited" : mode == "now-next" ? "new bytes" : mode == "missing" || mode == "rollback-io" ? null : "abc";
+            var expect = mode == "edited" || mode == "final-edit" || mode == "final-edit-no-backup" ? "edited" : mode == "now-next" ? "new bytes" : mode == "missing" || mode == "rollback-io" || mode == "rollback-io-no-backup" ? null : "abc";
             Check(ReadIfPresent(First) == expect, "unapproved/failed replacement changed preimage");
             if (retained) Check(File.ReadAllText(copies[0]) == "abc" && progress.Error!.Contains(copies[0]), "original not retained or location absent");
             if (stateFailure) Check(saveReached && !Directory.Exists(Path.Combine(_root, "BepInEx/plugins/new-directory")), "real mutation/state failure did not roll back the new directory tree");
-            if (mode == "rollback-io")
+            if (mode == "rollback-io" || mode == "rollback-io-no-backup")
             {
                 var rollbackCopy = Directory.GetFiles(Path.GetDirectoryName(Path.Combine(_root, First))!, "*.convoy-old-*").Single();
                 Check(File.ReadAllText(rollbackCopy) == "abc" && progress.Error!.Contains(rollbackCopy) && progress.Error.Contains("Could not restore"), "actual rollback failure or recovery path not reported");
             }
             if (mode == "backup-io") Check(progress.Error!.Contains("Could not back up"), "real backup I/O failure not surfaced");
-            _server.ExpectObjects(stateFailure ? new[] { Sha("new bytes"), Sha("new DLL") } : retained || cancelled || mode == "backup-io" ? new[] { Sha("new bytes") } : Array.Empty<string>());
+            _server.ExpectObjects(stateFailure ? new[] { Sha("new bytes"), Sha("new DLL") } : retained || cancelled || mode == "backup-io" || mode == "backup-io-no-backup" || mode == "final-edit-no-backup" ? new[] { Sha("new bytes") } : Array.Empty<string>());
+        }
+
+        public void OverwriteConflict(string mode)
+        {
+            Fresh();
+            var path = mode == "managed" ? Managed : mode == "bundle" ? Bundle : "BepInEx/plugins/fixture/data.txt";
+            var shared = mode.StartsWith("shared-", StringComparison.Ordinal);
+            var optional = mode == "optional-declined";
+            new ConvoyState { ServerUrl = _server.Url, EnabledGroups = { "optional" } }.Save();
+            var owner = mode == "another-mod" ? Id + 1 : Id;
+            var old = new ManifestMod { Id = owner, Optional = optional }.Add(path, "old bytes");
+            if (mode == "modified-owned")
+            {
+                _server.Publish(old);
+                Check(Run() == SyncResult.RestartRequired, "owned fixture not installed");
+                Write(path, "local bytes");
+            }
+            else
+            {
+                Write(path, "local bytes");
+                if (mode != "first-txt")
+                {
+                    _server.Publish(new ManifestMod { Id = owner, Optional = optional }.Add(path, "local bytes"));
+                    Check(Run() == SyncResult.UpToDate, "matching fixture not reused");
+                    Check(ConvoyState.Load().Mods.Single().Files.Single().Owned == false, "matching file adopted");
+                }
+            }
+            if (mode == "legacy" || mode == "missing-record")
+            {
+                var saved = ConvoyState.Load();
+                if (mode == "missing-record") saved.Mods.Single().Files.Clear();
+                else saved.Mods.Single().Files.Single().Length = null;
+                saved.Save();
+            }
+            var next = new ManifestMod { Id = Id, Version = "replacement", Optional = optional }.Add(path, "new bytes");
+            if (shared) _server.Publish(next, new ManifestMod { Id = Id + 1 }.Add(path, "new bytes"));
+            else _server.Publish(next);
+            var plan = Plan();
+            Check(plan.Replacements.Count == (shared ? 2 : 1), "ownership conflict not offered for review");
+            foreach (var candidate in plan.Replacements)
+                Check(candidate.Path == path && (candidate.ModId == Id || shared && candidate.ModId == Id + 1)
+                    && candidate.PriorXxh3_128 == Sha("local bytes") && candidate.NextXxh3_128 == Sha("new bytes"), "wrong conflict identity");
+            var before = ReadState();
+            Check(Run(plan) == SyncResult.Failed && ReadState() == before && ReadIfPresent(path) == "local bytes"
+                && RecoveryCopies().Length == 0, "empty consent mutated install");
+            _server.ExpectObjects();
+            var grants = plan.Replacements.ToList();
+            var keepBackup = mode != "shared-all-off";
+            if (mode == "shared-mixed-backup-reverse")
+                keepBackup = false;
+            var exact = grants[0];
+            grants[0] = new ReplacementConsent(mode == "origin" ? "http://127.0.0.1:1" : exact.Origin,
+                mode == "generation" ? Sha("old generation") : exact.Generation, mode == "mod" ? Id + 99 : exact.ModId,
+                mode == "path" ? path.ToUpperInvariant() : path, mode == "prior" ? Sha("wrong prior") : exact.PriorXxh3_128,
+                mode == "next" ? Sha("wrong next") : exact.NextXxh3_128, keepBackup);
+            if (mode == "edited") Write(path, "edited bytes");
+            if (mode == "missing") File.Delete(Path.Combine(_root, path));
+            if (mode == "now-next") Write(path, "new bytes");
+            var observed = ReadIfPresent(path);
+            if (mode == "shared-missing") grants.RemoveAt(1);
+            if (mode == "shared-selected")
+                grants[0] = new ReplacementConsent(exact.Origin, exact.Generation, exact.ModId, exact.Path,
+                    exact.PriorXxh3_128, exact.NextXxh3_128);
+            if (shared && grants.Count > 1 && mode != "shared-missing" && mode != "shared-selected")
+            {
+                var second = grants[1];
+                grants[1] = new ReplacementConsent(second.Origin, second.Generation, second.ModId, second.Path,
+                    second.PriorXxh3_128, second.NextXxh3_128,
+                    mode == "shared-mixed-backup-reverse");
+            }
+            if (mode == "duplicate") grants.Add(grants[0]);
+            if (mode == "state")
+            {
+                var saved = ConvoyState.Load();
+                saved.SkippedMods.Add(Id + 99);
+                saved.Save();
+                before = ReadState();
+            }
+            if (mode == "epoch")
+            {
+                var epoch = Path.Combine(_root, "BepInEx/config/Convoy/transfer-v2/root.lock");
+                File.WriteAllText(epoch, Guid.NewGuid().ToString("N"));
+            }
+            var ids = optional ? new List<long>() : shared ? new List<long> { Id, Id + 1 } : new List<long> { Id };
+            var progress = new SyncProgress();
+            var result = _engine.ExecuteSync(plan, ids, new HashSet<long>(), grants, progress);
+            if (mode == "shared-missing" || mode == "duplicate" || mode == "state" || mode == "epoch" || optional
+                || new[] { "origin", "generation", "mod", "path", "prior", "next", "edited", "missing", "now-next" }.Contains(mode))
+            {
+                var stateUnchanged = ReadState() == before;
+                var localUnchanged = ReadIfPresent(path) == observed;
+                var recoveryCount = RecoveryCopies().Length;
+                var expectedResult = mode == "epoch" ? SyncResult.Replan : SyncResult.Failed;
+                Check(result == expectedResult && stateUnchanged && localUnchanged && recoveryCount == 0,
+                    $"stale/surplus/incomplete approval rejected incorrectly: mode={mode}, result={result}, expected={expectedResult}, "
+                    + $"stateUnchanged={stateUnchanged}, localUnchanged={localUnchanged}, recoveryCount={recoveryCount}, error={progress.Error}");
+                if (mode == "epoch") Check(progress.Error?.Contains("game root updated; replan before applying") == true,
+                    "changed root epoch did not report its replan reason: " + progress.Error);
+                _server.ExpectObjects();
+                return;
+            }
+            var applied = mode == "bundle" ? SyncResult.Applied : SyncResult.RestartRequired;
+            Check(result == applied && ReadIfPresent(path) == "new bytes", "approved conflict not applied: " + result);
+            var installed = ConvoyState.Load().Mods.OrderBy(m => m.Id).ToArray();
+            var expectedIds = shared ? new[] { Id, Id + 1 } : new[] { Id };
+            Check(installed.Select(m => m.Id).SequenceEqual(expectedIds)
+                && installed.All(m => m.Files.Count == 1 && m.Files[0].Path == path && m.Files[0].Owned == true),
+                "approved write not owned exactly once by each expected contributor");
+            var expectedCopies = mode == "shared-all-off" ? 0 : 1;
+            var copies = RecoveryCopies();
+            Check(copies.Length == expectedCopies && (expectedCopies == 0 || (Path.GetExtension(copies[0]) == Path.GetExtension(path)
+                && File.ReadAllText(copies[0]) == "local bytes" && progress.Snapshot().Recovery!.Contains(copies[0]))),
+                "original backup choice or actual retained file path notice was not applied");
+            if (expectedCopies == 0) Check(progress.Snapshot().Recovery == null, "backup-off success reported a recovery notice");
+            _server.ExpectObjects(Sha("new bytes"));
+            next = new ManifestMod { Id = Id, Version = "next" }.Add(path, "later bytes");
+            if (shared) _server.Publish(next, new ManifestMod { Id = Id + 1, Version = "next" }.Add(path, "later bytes"));
+            else _server.Publish(next);
+            plan = Plan();
+            Check(plan.Replacements.Count == 0 && Run(plan) == applied && ReadIfPresent(path) == "later bytes", "owned update required renewed consent");
+            _server.ExpectObjects(Sha("later bytes"));
+            _server.Publish();
+            Check(Run() == applied && ReadIfPresent(path) == null && RecoveryCopies().Length == expectedCopies, "owned removal failed or deleted backup");
+            _server.ExpectObjects();
+        }
+
+        public void ExcludedOverlap(string mode)
+        {
+            Fresh();
+            var path = mode == "bundle" ? Bundle : "BepInEx/plugins/fixture/excluded.txt";
+            var initial = Required();
+            if (mode != "untracked") initial.Add(path, "original excluded bytes");
+            if (mode == "unowned") Write(path, "original excluded bytes");
+            _server.Publish(initial);
+            Check(Run() == SyncResult.RestartRequired, "excluded fixture setup failed");
+            if (mode == "missing") File.Delete(Path.Combine(_root, path));
+            else Write(path, "local excluded bytes");
+            if (mode == "legacy")
+            {
+                var saved = ConvoyState.Load();
+                var record = saved.Mods.Single().Files.Single(f => f.Path == path);
+                record.Sha256 = new string('a', 64);
+                record.Length = null;
+                saved.Save();
+            }
+            var protectedBefore = ConvoyState.Load().Mods.Single().Files.SingleOrDefault(f => f.Path == path);
+            var evidence = JsonConvert.SerializeObject(protectedBefore);
+            var local = ReadIfPresent(path);
+            var revision = new ManifestMod { Id = Id, Version = "overlap" }.Add(First, "updated eligible").Add(path, "forbidden remote");
+            _server.Publish(revision);
+            _server.Edit((doc, _) => doc["exclusions"] = new JArray(path.ToUpperInvariant()), null);
+            var before = ReadState();
+            var plan = Plan();
+            Check(plan.Replacements.All(c => c.Path != path), "excluded overwrite offered for review");
+            Check(ReadState() == before, "planning rewrote excluded evidence");
+            var forged = new ReplacementConsent(plan.ServerUrl, plan.Catalog.Generation, Id, path,
+                Sha(local ?? "original excluded bytes"), Sha("forbidden remote"));
+            Check(_engine.ExecuteSync(plan, new List<long> { Id }, new HashSet<long>(), new[] { forged }) == SyncResult.Failed
+                && ReadState() == before && ReadIfPresent(path) == local && ReadIfPresent(First) == "abc"
+                && RecoveryCopies().Length == 0, "forged excluded consent mutated file/state");
+            _server.ExpectObjects();
+            Check(Run(plan) == SyncResult.RestartRequired && ReadIfPresent(path) == local && ReadIfPresent(First) == "updated eligible",
+                "exclusion did not win while eligible sibling updated");
+            Check(JsonConvert.SerializeObject(ConvoyState.Load().Mods.Single().Files.SingleOrDefault(f => f.Path == path)) == evidence,
+                "excluded state evidence changed or incoming bytes were claimed");
+            Check(RecoveryCopies().Length == 0, "excluded file backed up for replacement");
+            _server.ExpectObjects(Sha("updated eligible"));
+            var settled = Plan();
+            Check(settled.Installs.Count == 0 && settled.Updates.Count == 0 && settled.Removals.Count == 0
+                && Run(settled) == SyncResult.UpToDate, "excluded inventory created perpetual sync updates");
+            Write(First, "damaged eligible");
+            var report = Verify();
+            Check(Issues(report).Count == 1 && IssueValue<string>(Issues(report).Single(), "Path") == First
+                && IssueValue<bool>(Issues(report).Single(), "CanRepair"), "excluded inventory blocked eligible verified repair");
+            Check(Repair(report, path) == SyncResult.Failed && ReadIfPresent(path) == local, "verified repair accepted excluded path");
+            Check(Repair(report, First) == SyncResult.RestartRequired && ReadIfPresent(path) == local, "eligible verified repair failed");
+            _server.ClearRequests();
+            Check(_engine.ExecuteRedownload(_engine.FetchCatalogPublic(), false) == SyncResult.UpToDate && ReadIfPresent(path) == local,
+                "full repair changed or rejected excluded inventory");
+            _server.ExpectObjects(Sha("updated eligible"));
+            _server.ClearRequests();
+            Check(_engine.ExecuteRedownload(_engine.FetchCatalogPublic(), true) == SyncResult.UpToDate && ReadIfPresent(path) == local,
+                "bundle repair changed or rejected excluded inventory");
+            _server.ExpectObjects();
+            Check(JsonConvert.SerializeObject(ConvoyState.Load().Mods.Single().Files.SingleOrDefault(f => f.Path == path)) == evidence,
+                "repair rewrote excluded evidence");
+            if (mode == "untracked")
+            {
+                _server.Publish(revision);
+                var reenabled = Plan();
+                Check(reenabled.Updates.Count == 1 && reenabled.Replacements.Single().Path == path,
+                    "removing exclusion did not reconsider newly eligible inventory");
+            }
+        }
+
+        public void ExcludedMigration(string mode, bool contributor)
+        {
+            Fresh();
+            const string path = "BepInEx/plugins/fixture/migrating.txt";
+            if (mode == "unowned") Write(path, "original bytes");
+            _server.Publish(Required().Add(path, "original bytes"));
+            Check(Run() == SyncResult.RestartRequired, "migration setup failed");
+            if (mode == "modified") Write(path, "local edit");
+            var local = ReadIfPresent(path);
+            var evidence = JsonConvert.SerializeObject(ConvoyState.Load().Mods.Single().Files.Single(f => f.Path == path));
+            var replacement = new ManifestMod { Id = Id + 1, Version = "migration" }.Add(First, "new sibling");
+            if (contributor) replacement.Add(path, "excluded incoming");
+            _server.Publish(replacement);
+            _server.Edit((doc, _) => doc["exclusions"] = new JArray(path), null);
+            Check(Run() == SyncResult.RestartRequired && ReadIfPresent(path) == local && ReadIfPresent(First) == "new sibling",
+                "migration lost protected bytes or sibling");
+            var record = ConvoyState.Load().Mods.Single().Files.SingleOrDefault(f => f.Path == path);
+            Check(contributor ? JsonConvert.SerializeObject(record) == evidence : record == null,
+                "migration did not preserve original evidence or untrack orphan");
+            _server.Publish(new ManifestMod { Id = Id + 1, Version = "migration" }.Add(First, "new sibling"));
+            Check(Run() != SyncResult.Failed, "exclusion end failed");
+            Check(ReadIfPresent(path) == (contributor && mode == "owned" ? null : local),
+                "exclusion end violated retirement policy");
+        }
+
+        public void ExcludedLastAdvertiserDrops(string mode, bool modifiedSibling = false, bool update = false)
+        {
+            Fresh();
+            const string path = "BepInEx/plugins/fixture/last-advertiser.txt";
+            if (mode == "unowned") Write(path, "original");
+            _server.Publish(Required().Add(path, "original"));
+            Check(Run() == SyncResult.RestartRequired, "initial install failed");
+            if (mode == "modified") Write(path, "local edit");
+            var local = ReadIfPresent(path);
+            var b = new ManifestMod { Id = Id + 1, Version = "same" }.Add(First, "sibling").Add(path, "excluded incoming");
+            _server.Publish(b);
+            _server.Edit((doc, _) => doc["exclusions"] = new JArray(path), null);
+            Check(Run() == SyncResult.RestartRequired && ReadIfPresent(path) == local, "excluded migration failed");
+            Check(ConvoyState.Load().Mods.Single().Files.Any(f => f.Path == path), "advertised evidence was not retained");
+            _server.Publish(new ManifestMod { Id = Id + 1, Version = update ? "new" : "same" }.Add(First, "sibling"));
+            _server.Edit((doc, _) => doc["exclusions"] = new JArray(path), null);
+            if (modifiedSibling) Write(First, "edited sibling");
+            _server.ClearRequests();
+            var plan = Plan();
+            Check(plan.Replacements.Count == 0, "metadata reconciliation offered an unchanged sibling overwrite");
+            if (plan.Installs.Count + plan.Updates.Count + plan.Removals.Count != 0)
+                Check(Run(plan) != SyncResult.Failed, "metadata reconciliation failed");
+            Check(ReadIfPresent(path) == local && ReadIfPresent(First) == (modifiedSibling ? "edited sibling" : "sibling"), "reconciliation changed live bytes");
+            Check(!ConvoyState.Load().Mods.Single().Files.Any(f => f.Path == path), "unadvertised excluded path remained tracked");
+            _server.ExpectObjects();
+            var settled = Plan();
+            Check(settled.Installs.Count + settled.Updates.Count + settled.Removals.Count == 0, "orphan reconciliation did not settle");
+            _server.Publish(new ManifestMod { Id = Id + 1, Version = update ? "new" : "same" }.Add(First, "sibling"));
+            var afterExclusion = Plan();
+            if (afterExclusion.Installs.Count + afterExclusion.Updates.Count + afterExclusion.Removals.Count != 0)
+                Check(Run(afterExclusion) != SyncResult.Failed, "exclusion end failed");
+            Check(ReadIfPresent(path) == local && !ConvoyState.Load().Mods.Single().Files.Any(f => f.Path == path),
+                "exclusion end deleted or retracked orphan");
+            _server.ExpectObjects();
+        }
+
+        public void ExcludedSharedAdvertiser()
+        {
+            Fresh();
+            const string path = "BepInEx/plugins/fixture/shared-excluded.txt";
+            _server.Publish(Required().Add(path, "original"));
+            Check(Run() == SyncResult.RestartRequired, "shared setup failed");
+            var b = new ManifestMod { Id = Id + 1, Version = "same" }.Add(First, "sibling").Add(path, "excluded");
+            var c = new ManifestMod { Id = Id + 2, Version = "same" }.Add(path, "excluded");
+            _server.Publish(b, c);
+            _server.Edit((doc, _) => doc["exclusions"] = new JArray(path), null);
+            Check(Run() == SyncResult.RestartRequired, "shared migration failed");
+            _server.Publish(new ManifestMod { Id = Id + 1, Version = "same" }.Add(First, "sibling"), c);
+            _server.Edit((doc, _) => doc["exclusions"] = new JArray(path), null);
+            var plan = Plan();
+            if (plan.Installs.Count + plan.Updates.Count + plan.Removals.Count != 0)
+                Check(Run(plan) != SyncResult.Failed, "shared reconciliation failed");
+            Check(ReadIfPresent(path) == "original" && ConvoyState.Load().Mods.Any(m => m.Files.Any(f => f.Path == path)),
+                "remaining advertiser lost its excluded evidence or bytes");
+        }
+
+        public void ExcludedOrphanSurvivor()
+        {
+            Fresh();
+            const string path = "BepInEx/plugins/fixture/orphan.txt";
+            _server.Publish(Required().Add(path, "original"));
+            Check(Run() == SyncResult.RestartRequired, "orphan setup failed");
+            var state = ConvoyState.Load();
+            var record = state.Mods.Single().Files.Single(f => f.Path == path);
+            state.Mods.Add(new ModState { Id = Id + 1, Version = "old", Files = { record } });
+            state.Save();
+            _server.Publish(new ManifestMod { Id = Id + 1, Version = "new" }.Add(First, "sibling"));
+            _server.Edit((doc, _) => doc["exclusions"] = new JArray(path), null);
+            Check(Run() == SyncResult.RestartRequired && ReadIfPresent(path) == "original", "orphan bytes changed");
+            Check(!ConvoyState.Load().Mods.Single().Files.Any(f => f.Path == path), "unadvertised orphan remained tracked");
+        }
+
+        public void ExcludedLineage(string mode)
+        {
+            Fresh();
+            const string path = "BepInEx/plugins/fixture/lineage.txt";
+            _server.Publish(Required().Add(path, "original"));
+            Check(Run() == SyncResult.RestartRequired, "lineage setup failed");
+            var state = ConvoyState.Load();
+            var original = state.Mods.Single().Files.Single(f => f.Path == path);
+            var duplicate = JsonConvert.DeserializeObject<ModFileState>(JsonConvert.SerializeObject(original))!;
+            original.Legacy = new LegacyFileBaseline { Hash = "first-history" };
+            duplicate.Legacy = new LegacyFileBaseline { Hash = "second-history" };
+            if (mode == "proof") { original.Length = null; original.Sha256 = new string('a', 64); }
+            if (mode == "legacy") original.Legacy = null;
+            state.Mods.Add(new ModState { Id = Id + 1, Version = "old", Files = { duplicate } });
+            if (mode == "survivor") state.Mods.Add(new ModState { Id = Id + 2, Version = "old", Files = {
+                JsonConvert.DeserializeObject<ModFileState>(JsonConvert.SerializeObject(duplicate))! } });
+            state.Mods.Reverse();
+            state.Save();
+            var replacement = new ManifestMod { Id = Id + 2, Version = "new" }.Add(First, "sibling").Add(path, "excluded");
+            _server.Publish(replacement);
+            _server.Edit((doc, _) => doc["exclusions"] = new JArray(path), null);
+            Check(Run() == SyncResult.RestartRequired, "lineage migration failed");
+            var actual = ConvoyState.Load().Mods.Single().Files.Single(f => f.Path == path);
+            Check(JsonConvert.SerializeObject(actual) == JsonConvert.SerializeObject(mode == "order" ? original : duplicate),
+                "lineage choice was not intact, deterministic, or survivor preferred");
+        }
+
+        public void ExclusionRetirement(string mode)
+        {
+            Fresh();
+            const string path = "BepInEx/plugins/fixture/retiring.txt";
+            if (mode == "unowned") Write(path, "original bytes");
+            _server.Publish(Required().Add(path, "original bytes").Add(Bundle, "eligible bundle"));
+            Check(Run() == SyncResult.RestartRequired, "retirement fixture setup failed");
+            if (mode == "modified") Write(path, "local edit");
+            var local = ReadIfPresent(path);
+            var record = JsonConvert.SerializeObject(ConvoyState.Load().Mods.Single().Files.Single(f => f.Path == path));
+            _server.Publish(new ManifestMod { Id = Id, Version = "same-version" }.Add(First, "abc")
+                .Add(path, "excluded defaults").Add(Bundle, "eligible bundle"));
+            _server.Edit((doc, _) => doc["exclusions"] = new JArray(path), null);
+            var excluded = Plan();
+            Check(excluded.Replacements.Count == 0 && Run(excluded) == SyncResult.UpToDate
+                && ReadIfPresent(path) == local
+                && JsonConvert.SerializeObject(ConvoyState.Load().Mods.Single().Files.Single(f => f.Path == path)) == record,
+                "excluded original or ownership evidence changed");
+            _server.ExpectObjects();
+            _server.Publish(new ManifestMod { Id = Id, Version = "same-version" }.Add(First, "abc").Add(Bundle, "eligible bundle"));
+            var plan = Plan();
+            Check(plan.Updates.Count == 1 && plan.Updates.Single().Id == Id && plan.Replacements.Count == 0,
+                "same-version removal of exclusion and asset did not plan retirement");
+            Check(Run(plan) == (mode == "owned" ? SyncResult.RestartRequired : SyncResult.UpToDate), "retirement returned wrong result");
+            var remaining = mode == "owned" ? null : local;
+            Check(ReadIfPresent(path) == remaining && !ConvoyState.Load().Mods.Single().Files.Any(f => f.Path == path)
+                && RecoveryCopies().Length == 0, "retirement violated ownership rules or retained obsolete evidence");
+            _server.ExpectObjects();
+            var settled = Plan();
+            Check(settled.Installs.Count == 0 && settled.Updates.Count == 0 && settled.Removals.Count == 0,
+                "retirement did not settle the inventory");
+            Write(First, "damaged sibling");
+            var report = Verify();
+            Check(Issues(report).Count == 1 && IssueValue<string>(Issues(report).Single(), "Path") == First
+                && IssueValue<bool>(Issues(report).Single(), "CanRepair"), "obsolete excluded record still blocked exact sibling repair");
+            Check(Repair(report, First) == SyncResult.RestartRequired && ReadIfPresent(First) == "abc"
+                && ReadIfPresent(path) == remaining, "verified sibling repair changed retired original");
+            _server.ClearRequests();
+            Check(_engine.ExecuteRedownload(_engine.FetchCatalogPublic(), true) == SyncResult.UpToDate
+                && ReadIfPresent(path) == remaining, "reconciled inventory still blocked bundle redownload");
+            _server.ExpectObjects(Sha("eligible bundle"));
+        }
+
+        public void UppercaseConfiguration(string mode)
+        {
+            // Isolate the transaction root so the normal lowercase private state tree cannot mask this case with an alias error.
+            var root = Path.Combine(_root, "uppercase-root");
+            const string path = "BepInEx/CONFIG/fixture.cfg";
+            var target = Path.Combine(root, path);
+            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+            File.WriteAllText(target, "local configuration");
+            _server.Publish(new ManifestMod { Id = Id }.Add(path, "published defaults"));
+            var catalog = _engine.FetchCatalogPublic();
+            var mod = catalog.Groups.Single().Mods.Single();
+            var asset = mod.Files.Single();
+            var records = mode == "untracked" ? Array.Empty<ModState>() : new[] { new ModState { Id = Id,
+                Files = { new ModFileState { Path = path, Hash = Sha("old defaults"), Length = 12, Owned = mode == "owned" } } } };
+            var type = typeof(SyncEngine).Assembly.GetType("Convoy.SyncFiles", true)!;
+            const BindingFlags flags = BindingFlags.NonPublic | BindingFlags.Instance;
+            var files = Activator.CreateInstance(type, flags, null, new object[] { root, records }, null)!;
+            object? Call(string method, params object[] args) => type.GetMethod(method, flags)!.Invoke(files, args);
+            var actual = Call("Observe", path);
+            var candidate = typeof(SyncEngine).GetMethod("Candidate", BindingFlags.NonPublic | BindingFlags.Static)!
+                .Invoke(null, new[] { catalog, (object)mod, asset, actual!, files });
+            Check(candidate == null, "uppercase configuration offered overwrite consent");
+            var approvals = 0;
+            var before = ReadState();
+            var decisionType = typeof(SyncEngine).Assembly.GetType("Convoy.ReplacementDecision", true)!;
+            var callbackType = typeof(Func<,,>).MakeGenericType(typeof(DeliveryAsset), typeof(DeliveryAsset), decisionType);
+            var left = Expression.Parameter(typeof(DeliveryAsset), "left");
+            var right = Expression.Parameter(typeof(DeliveryAsset), "right");
+            var mark = Expression.Call(Expression.Constant((Action)(() => approvals++)), typeof(Action).GetMethod("Invoke")!);
+            var callback = Expression.Lambda(callbackType,
+                Expression.Block(mark, Expression.Constant(Enum.Parse(decisionType, "Overwrite"), decisionType)), left, right).Compile();
+            Call("PreflightWithConsent", new Dictionary<string, DeliveryAsset> { [path] = asset }, Array.Empty<ModFileState>(),
+                Array.Empty<ModFileState>(), callback, false);
+            Check(approvals == 0 && ((ModFileState)Call("Record", asset)!).Owned == false,
+                "uppercase configuration consumed consent or adopted ownership");
+            Call("Apply", (Action<string, Stream>)((_, __) => throw new InvalidOperationException("protected file requested bytes")), (Action)(() => { }));
+            Check(File.ReadAllText(target) == "local configuration" && ReadState() == before && RecoveryCopies().Length == 0,
+                "uppercase configuration or state changed");
+            _server.ExpectObjects();
         }
 
         public void ForbiddenRecovery(string mode)
@@ -2067,21 +2654,25 @@ internal static class Program
             var before = ReadState();
             _server.Publish(new ManifestMod { Id = Id }.Add(First, "new bytes"));
             var plan = Plan();
+            var backupOff = mode.EndsWith("-no-backup", StringComparison.Ordinal);
+            var admissionMode = backupOff ? mode.Substring(0, mode.Length - "-no-backup".Length) : mode;
             var flags = BindingFlags.Instance | BindingFlags.NonPublic;
             var free = long.MaxValue;
-            if (mode == "volume") typeof(SyncEngine).GetProperty("VolumeIdentity", flags)!.SetValue(_engine,
+            if (admissionMode == "volume") typeof(SyncEngine).GetProperty("VolumeIdentity", flags)!.SetValue(_engine,
                 (Func<string, string>)(target => target.StartsWith(RecoveryDir + Path.DirectorySeparatorChar, StringComparison.Ordinal) ? "other" : "game"));
-            if (mode == "original-bytes") free = 128 * 1024;
-            if (mode == "final-304") _server.Conditional = () => { if (RecoveryCopies().Length == 1) Interlocked.Exchange(ref free, 0); };
+            if (admissionMode == "original-bytes") free = backupOff ? 1 : 128 * 1024;
+            if (admissionMode == "final-304") _server.Conditional = () => { if (RecoveryCopies().Length == (backupOff ? 0 : 1)) Interlocked.Exchange(ref free, 0); };
             typeof(SyncEngine).GetProperty("AvailableSpace", flags)!.SetValue(_engine, (Func<string, long>)(_ => Interlocked.Read(ref free)));
             var progress = new SyncProgress();
-            Check(_engine.ExecuteSync(plan, new List<long> { Id }, new HashSet<long>(), plan.Replacements, progress) == SyncResult.Failed
-                && progress.Error!.Contains(mode == "volume" ? "same volume" : "free space"), "backup was omitted from admission");
+            var grants = plan.Replacements.Select(c => new ReplacementConsent(c.Origin, c.Generation, c.ModId, c.Path,
+                c.PriorXxh3_128, c.NextXxh3_128, !backupOff)).ToArray();
+            Check(_engine.ExecuteSync(plan, new List<long> { Id }, new HashSet<long>(), grants, progress) == SyncResult.Failed
+                && progress.Error!.Contains(admissionMode == "volume" ? "same volume" : "free space"), "backup was omitted from admission");
             Check(ReadState() == before && ReadIfPresent(First) == bytes, "recovery admission mutated live bytes/state");
             var copies = RecoveryCopies();
-            Check(copies.Length == (mode == "final-304" ? 1 : 0), "admission made incorrect recovery copies");
+            Check(copies.Length == (backupOff ? 0 : admissionMode == "final-304" ? 1 : 0), "admission made incorrect recovery copies");
             if (copies.Length == 1) Check(File.ReadAllText(copies[0]) == bytes, "verified original was not retained after failed admission");
-            _server.ExpectObjects(mode == "volume" ? Array.Empty<string>() : new[] { Sha("new bytes") });
+            _server.ExpectObjects(admissionMode == "volume" ? Array.Empty<string>() : new[] { Sha("new bytes") });
         }
 
         public void RepairResume()
@@ -2107,6 +2698,61 @@ internal static class Program
                 "external token did not cancel repair at publication");
             Check(ReadState() == baseline && ReadIfPresent(Bundle) == null, "cancelled repair wrote files/state");
             _server.ExpectObjects(bundlesOnly ? new[] { Sha("bundle bytes") } : new[] { Abc, Sha("bundle bytes") });
+        }
+
+        public void DuplicateBackupConsent()
+        {
+            Fresh();
+            Write(First, "local bytes");
+            _server.Publish(Required());
+            var plan = Plan();
+            var grant = plan.Replacements.Single();
+            var other = new ReplacementConsent(grant.Origin, grant.Generation, grant.ModId, grant.Path,
+                grant.PriorXxh3_128, grant.NextXxh3_128, false);
+            var before = ReadIfPresent(First);
+            _server.ClearRequests();
+            Check(_engine.ExecuteSync(plan, new List<long> { Id }, new HashSet<long>(), new[] { grant, other }) == SyncResult.Failed,
+                "duplicate identity with different backup choice accepted");
+            Check(ReadIfPresent(First) == before && !File.Exists(StateFile) && RecoveryCopies().Length == 0,
+                "duplicate consent mutated bytes, state or recovery");
+            _server.ExpectObjects();
+        }
+
+        public void MissingSiblingConsent()
+        {
+            Fresh();
+            _server.Publish(Required().Add(Second, "sibling"));
+            Check(Run() == SyncResult.RestartRequired, "fixture install failed");
+            File.Delete(Path.Combine(_root, Second));
+            Write(First, "local modification");
+            var plan = Plan();
+            Check(plan.Updates.Count == 1 && plan.Replacements.Count == 1, "missing sibling did not offer modified original");
+            Check(_engine.ExecuteSync(plan, new List<long> { Id }, new HashSet<long>(), plan.Replacements) == SyncResult.RestartRequired
+                && ReadIfPresent(First) == "abc" && ReadIfPresent(Second) == "sibling", "legitimate offered replacement rejected");
+        }
+
+        public void ReplayOldConsent()
+        {
+            Fresh();
+            Write(First, "original local bytes");
+            _server.Publish(Required());
+            var initial = Plan();
+            var grant = initial.Replacements.Single();
+            Check(_engine.ExecuteSync(initial, new List<long> { Id }, new HashSet<long>(), new[] { grant }) == SyncResult.RestartRequired,
+                "fixture replacement failed");
+            Write(First, "original local bytes");
+            var fresh = Plan();
+            Check(fresh.Replacements.Count == 0 && fresh.Installs.Count == 0 && fresh.Updates.Count == 0, "fresh plan was not unchanged");
+            var before = ReadState();
+            var copies = RecoveryCopies().Length;
+            fresh.Installs = new List<PlannedMod> { new PlannedMod { Id = Id, IsRequired = true } };
+            fresh.Updates = new List<PlannedMod>(fresh.Installs);
+            _server.ClearRequests();
+            var result = _engine.ExecuteSync(fresh, new List<long> { Id }, new HashSet<long>(), new[] { grant });
+            Check(result == SyncResult.Failed, "old consent authorized an unplanned overwrite");
+            Check(ReadState() == before && ReadIfPresent(First) == "original local bytes" && RecoveryCopies().Length == copies,
+                "rejected replay changed state, bytes, or recovery");
+            _server.ExpectObjects();
         }
 
         public void SwappedPlan(bool origin)
@@ -2276,6 +2922,36 @@ internal static class Program
             Check(progress.Snapshot().CanCancel && ReadState() == state && ReadIfPresent(First) == "abc"
                 && File.ReadAllText(epoch) == epochBefore && File.ReadAllText(RecoveryCopies().Single()) == "abc"
                 && !Directory.EnumerateFiles(_root, "*.convoy-old-*", SearchOption.AllDirectories).Any(), "failed admission mutated state/epoch/live files or removed recovery");
+            _server.ExpectObjects(Sha("new bytes"));
+        }
+
+        public void PostHashAdmissionNoBackup(bool republish)
+        {
+            Fresh();
+            Write(First, "abc");
+            _server.Publish(Required());
+            Check(Run() == SyncResult.UpToDate, "missing original v2 proof");
+            var state = ReadState();
+            _server.Publish(new ManifestMod { Id = Id, Version = "update" }.Add(First, "new bytes"));
+            var plan = Plan();
+            var progress = new SyncProgress();
+            var free = long.MaxValue;
+            var changed = 0;
+            SetObserver(progress, "BeforeObjectRead", (Action<long>)(_ =>
+            {
+                if (Interlocked.Exchange(ref changed, 1) != 0) return;
+                if (republish) _server.PublishWithoutClearing(new ManifestMod { Id = Id, Version = "new generation" }.Add(First, "later bytes"));
+                else Interlocked.Exchange(ref free, 0);
+            }));
+            typeof(SyncEngine).GetProperty("AvailableSpace", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(_engine,
+                (Func<string, long>)(_ => Interlocked.Read(ref free)));
+            var grants = plan.Replacements.Select(c => new ReplacementConsent(c.Origin, c.Generation, c.ModId, c.Path,
+                c.PriorXxh3_128, c.NextXxh3_128, false)).ToArray();
+            var result = _engine.ExecuteSync(plan, new List<long> { Id }, new HashSet<long>(), grants, progress);
+            Check(republish ? result == SyncResult.Replan : result == SyncResult.Failed && progress.Error!.Contains("free space"),
+                "backup-off final publication/admission gate was bypassed");
+            Check(ReadState() == state && ReadIfPresent(First) == "abc" && RecoveryCopies().Length == 0,
+                "backup-off publication/admission failure mutated state, live bytes, or retained a copy");
             _server.ExpectObjects(Sha("new bytes"));
         }
 

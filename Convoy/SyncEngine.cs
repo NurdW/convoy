@@ -32,8 +32,12 @@ namespace Convoy
         public string Path { get; }
         public string PriorXxh3_128 { get; }
         public string NextXxh3_128 { get; }
+        public bool KeepBackup { get; }
 
         public ReplacementConsent(string origin, string generation, long modId, string path, string priorXxh3_128, string nextXxh3_128)
+            : this(origin, generation, modId, path, priorXxh3_128, nextXxh3_128, true) { }
+
+        public ReplacementConsent(string origin, string generation, long modId, string path, string priorXxh3_128, string nextXxh3_128, bool keepBackup)
         {
             Origin = FileDelivery.Origin(origin).GetLeftPart(UriPartial.Authority);
             Generation = generation;
@@ -41,10 +45,11 @@ namespace Convoy
             Path = path;
             PriorXxh3_128 = priorXxh3_128;
             NextXxh3_128 = nextXxh3_128;
+            KeepBackup = keepBackup;
         }
 
-        internal bool Matches(ReplacementConsent other) => Origin == other.Origin && Generation == other.Generation
-            && ModId == other.ModId && Path == other.Path && PriorXxh3_128 == other.PriorXxh3_128 && NextXxh3_128 == other.NextXxh3_128;
+        internal (string, string, long, string, string, string) Identity =>
+            (Origin, Generation, ModId, Path, PriorXxh3_128, NextXxh3_128);
     }
 
     public class SyncPlan
@@ -57,6 +62,15 @@ namespace Convoy
             internal readonly Uri Origin;
             internal readonly ConvoyState.Snapshot Snapshot;
             internal readonly string Epoch;
+            private HashSet<(string, string, long, string, string, string)> _offered = new HashSet<(string, string, long, string, string, string)>();
+            private bool _sealed;
+            internal void SealOffers(IEnumerable<ReplacementConsent> offers)
+            {
+                if (_sealed) throw new InvalidOperationException("Plan offers already captured");
+                _offered = new HashSet<(string, string, long, string, string, string)>(offers.Select(o => o.Identity));
+                _sealed = true;
+            }
+            internal bool Offered(ReplacementConsent offer) => _sealed && _offered.Contains(offer.Identity);
 
             internal ExecutionInput(DeliveryManifest catalog, Uri origin, ConvoyState.Snapshot snapshot, string epoch)
             { Catalog = catalog; Origin = origin; Snapshot = snapshot; Epoch = epoch; }
@@ -152,33 +166,27 @@ namespace Convoy
             if (ConfiguredOrigin() != origin) throw new InvalidOperationException("SPT origin changed; replan before applying");
         }
 
-        private static string Identity(CatalogMod mod)
+        private static string Identity(CatalogMod mod, ISet<string> excluded)
         {
-            var canonical = string.Join("\n", mod.Assets.OrderBy(a => a.Path, StringComparer.Ordinal)
+            var canonical = string.Join("\n", mod.Assets.Where(a => !excluded.Contains(a.Path)).OrderBy(a => a.Path, StringComparer.Ordinal)
                 .Select(a => a.Xxh3_128 + " " + a.Length.ToString(System.Globalization.CultureInfo.InvariantCulture) + " " + a.Path));
             using var bytes = new MemoryStream(Encoding.UTF8.GetBytes(canonical), false);
             return Hash128.Compute(bytes, default);
         }
 
         // A grant only describes a particular preimage; authority is derived again from the locked snapshot.
-        private static ReplacementConsent? Candidate(DeliveryManifest catalog, ModState? previous, CatalogMod mod,
-            DeliveryAsset asset, DeliveryAsset? actual, string nextIdentity)
+        private static ReplacementConsent? Candidate(DeliveryManifest catalog, CatalogMod mod, DeliveryAsset asset,
+            DeliveryAsset? actual, SyncFiles files)
         {
-            if (previous == null || !DeliveryManifest.Hex(previous.Manifest ?? "", 32)
-                || (previous.Version == mod.Version && previous.Manifest == nextIdentity)
-                || actual == null || actual.Same(asset) || !asset.Path.StartsWith("BepInEx/plugins/", StringComparison.Ordinal)
-                || !asset.Path.EndsWith(".dll", StringComparison.Ordinal)) return null;
-            var prior = previous.Files.SingleOrDefault(f => f.Path == asset.Path);
-            if (prior?.Owned != false || prior.Sha256 != null || prior.Length != actual.Length || prior.Hash != actual.Xxh3_128)
-                return null;
-            return new ReplacementConsent(OriginName(catalog.Origin), catalog.Generation, mod.Id, asset.Path, actual.Xxh3_128, asset.Xxh3_128);
+            if (!files.RequiresReplacement(asset, actual)) return null;
+            return new ReplacementConsent(OriginName(catalog.Origin), catalog.Generation, mod.Id, asset.Path, actual!.Xxh3_128, asset.Xxh3_128);
         }
 
-        private static bool ExactInventory(ModState installed, CatalogMod published, bool ignoreConfiguration = false)
+        private static bool ExactInventory(ModState installed, CatalogMod published, ISet<string> excluded, bool ignoreConfiguration = false)
         {
-            if (installed.Version != published.Version || installed.Manifest != Identity(published)) return false;
-            var records = installed.Files.Where(f => !ignoreConfiguration || !SyncFiles.Configuration(f.Path)).ToArray();
-            var assets = published.Assets.Where(a => !ignoreConfiguration || !SyncFiles.Configuration(a.Path)).ToArray();
+            if (installed.Version != published.Version || installed.Manifest != Identity(published, excluded)) return false;
+            var records = installed.Files.Where(f => !excluded.Contains(f.Path) && (!ignoreConfiguration || !SyncFiles.Configuration(f.Path))).ToArray();
+            var assets = published.Assets.Where(a => !excluded.Contains(a.Path) && (!ignoreConfiguration || !SyncFiles.Configuration(a.Path))).ToArray();
             var files = records.ToLookup(f => f.Path, StringComparer.Ordinal);
             return records.Length == assets.Length && assets.All(asset =>
             {
@@ -206,6 +214,7 @@ namespace Convoy
             files.Progress = progress;
             files.Cancel = cancel;
             var replacements = new List<ReplacementConsent>();
+            var excluded = new HashSet<string>(catalog.Exclusions, StringComparer.OrdinalIgnoreCase);
             var current = state.Mods.ToDictionary(m => m.Id);
             var inventory = new Dictionary<long, (CatalogGroup Group, CatalogMod Mod)>();
             foreach (var group in catalog.Groups)
@@ -222,23 +231,23 @@ namespace Convoy
                     if (skipped) continue;
                     var row = new PlannedMod { Id = mod.Id, Name = mod.Name, Version = mod.Version,
                         GroupName = group.Name, GroupSlug = group.Slug, IsRequired = required, OldVersion = existing?.Version };
-                    var nextIdentity = existing == null ? null : Identity(mod);
+                    var nextIdentity = existing == null ? null : Identity(mod, excluded);
+                    var publishedPaths = new HashSet<string>(mod.Assets.Select(a => a.Path), StringComparer.Ordinal);
                     if (existing == null) plan.Installs.Add(row);
                     else if (existing.Version != mod.Version || existing.Manifest != nextIdentity
-                        || mod.Assets.Any(a => !File.Exists(files.Resolve(a.Path))))
+                        || existing.Files.Any(f => !SyncFiles.Configuration(f.Path) && !excluded.Contains(f.Path) && !publishedPaths.Contains(f.Path))
+                        || mod.Assets.Any(a => !excluded.Contains(a.Path) && !File.Exists(files.Resolve(a.Path))))
                     {
                         plan.Updates.Add(row);
-                        var candidates = existing.Files.Where(f => f.Owned == false && DeliveryManifest.Hex(f.Hash, 32) && f.Sha256 == null)
-                            .ToLookup(f => f.Path, StringComparer.Ordinal);
-                        foreach (var asset in mod.Files.Where(a => a.Path.StartsWith("BepInEx/plugins/", StringComparison.Ordinal)
-                            && a.Path.EndsWith(".dll", StringComparison.Ordinal) && candidates.Contains(a.Path)
-                            && candidates[a.Path].Any(f => f.Hash != a.Xxh3_128)))
-                        {
-                            var replacement = Candidate(catalog, existing, mod, asset, files.Observe(asset.Path), nextIdentity!);
-                            if (replacement != null) replacements.Add(replacement);
-                        }
+                    }
+                    else continue;
+                    foreach (var asset in mod.Assets.Where(a => !excluded.Contains(a.Path) && !SyncFiles.Configuration(a.Path)))
+                    {
+                        var replacement = Candidate(catalog, mod, asset, files.Observe(asset.Path), files);
+                        if (replacement != null) replacements.Add(replacement);
                     }
                 }
+            plan.Captured!.SealOffers(replacements);
             plan.Replacements = replacements.AsReadOnly();
             foreach (var mod in current.Values.Where(m => !plan.WantedMods.ContainsKey(m.Id)))
             {
@@ -254,9 +263,11 @@ namespace Convoy
             if (plan.Installs.Count + plan.Updates.Count + plan.Removals.Count == 0)
             {
                 var skipsChanged = state.SkippedMods.RemoveWhere(id => !inventory.ContainsKey(id)) != 0;
+                var orphansChanged = PruneExcludedOrphans(state.Mods,
+                    inventory.ToDictionary(item => item.Key, item => item.Value.Mod), excluded);
                 RequireCurrent(origin, catalog, progress, cancel);
                 RequireStateAndOrigin(files, snapshot, origin);
-                if (groupsChanged || skipsChanged)
+                if (groupsChanged || skipsChanged || orphansChanged)
                 {
                     spool.RequireFree(StateBytes(state));
                     progress?.BeginApply();
@@ -275,7 +286,8 @@ namespace Convoy
         {
             var state = snapshot.Parse();
             CheckStateOrigin(state, spool.Origin);
-            var legacy = LegacyRecords(state);
+            var excluded = new HashSet<string>(catalog.Exclusions, StringComparer.OrdinalIgnoreCase);
+            var legacy = LegacyRecords(state).Where(f => !excluded.Contains(f.Path)).ToArray();
             if (legacy.Length == 0) return snapshot;
             var files = Guard(catalog, state, spool.Origin, cancel, progress);
             files.Progress = progress;
@@ -356,9 +368,9 @@ namespace Convoy
             var files = new SyncFiles(_gameRoot, Array.Empty<ModState>(), cancel) { Progress = progress };
             RequireStateAndOrigin(files, captured.Snapshot, captured.Origin);
             var published = captured.Catalog.Groups.SelectMany(g => g.Mods).ToDictionary(m => m.Id);
-            var changed = new HashSet<long>(state.Mods.Where(m => !published.TryGetValue(m.Id, out var mod)
-                || !ExactInventory(m, mod, ignoreConfiguration: true)).Select(m => m.Id));
             var excluded = new HashSet<string>(captured.Catalog.Exclusions, StringComparer.OrdinalIgnoreCase);
+            var changed = new HashSet<long>(state.Mods.Where(m => !published.TryGetValue(m.Id, out var mod)
+                || !ExactInventory(m, mod, excluded, ignoreConfiguration: true)).Select(m => m.Id));
             var assets = Assets(published.Values.SelectMany(m => m.Assets));
             var records = state.Mods.SelectMany(m => m.Files.Select(f => (Mod: m, File: f))).ToArray();
             using (files.IndexPaths())
@@ -456,11 +468,12 @@ namespace Convoy
                 if (!bundlesOnly)
                     return ExecuteSyncLocked(spool, new SyncPlan.ExecutionInput(catalog, origin, snapshot, spool.Epoch()), Array.Empty<long>(),
                         mods.Keys.ToList(), state.SkippedMods, Array.Empty<ReplacementConsent>(), progress, cancel, repair: true);
-                if (state.Mods.Any(m => !mods.TryGetValue(m.Id, out var published) || !ExactInventory(m, published)))
+                var excluded = new HashSet<string>(catalog.Exclusions, StringComparer.OrdinalIgnoreCase);
+                if (state.Mods.Any(m => !mods.TryGetValue(m.Id, out var published) || !ExactInventory(m, published, excluded)))
                     throw new InvalidOperationException("Bundle repair requires an exact installed Convoy revision for every mod; run normal sync first");
                 transaction.Progress = progress;
                 transaction.Cancel = cancel;
-                var incoming = Assets(mods.Values.SelectMany(m => m.Bundles));
+                var incoming = Assets(mods.Values.SelectMany(m => m.Bundles).Where(a => !excluded.Contains(a.Path)));
                 transaction.PreflightWithConsent(incoming, Array.Empty<ModFileState>(), Array.Empty<ModFileState>(), null, true);
                 var result = Apply(spool, origin, catalog, transaction, incoming, snapshot, () => { }, progress, cancel, force: true);
                 SendReport(result == SyncResult.UpToDate ? "up_to_date" : "updated", state.Mods, null);
@@ -522,26 +535,36 @@ namespace Convoy
                 throw new InvalidOperationException("Invalid confirmed mod selection");
             var accepted = published.Values.Where(m => confirmed.Contains(m.Id)).ToList();
             var retained = state.Mods.Where(m => !confirmed.Contains(m.Id) && !removed.Contains(m.Id)).ToList();
-            var incoming = Assets(accepted.SelectMany(m => m.Assets));
             var excluded = new HashSet<string>(catalog.Exclusions, StringComparer.OrdinalIgnoreCase);
-            var identities = accepted.ToDictionary(m => m.Id, Identity);
-            var contributors = accepted.SelectMany(m => m.Assets.Select(a => (a.Path, Mod: m))).ToLookup(x => x.Path, x => x.Mod, StringComparer.Ordinal);
-            var used = new HashSet<ReplacementConsent>();
-            bool Approved(DeliveryAsset asset, DeliveryAsset actual) => !repair && contributors[asset.Path].All(mod =>
+            var incoming = Assets(accepted.SelectMany(m => m.Assets).Where(a => !excluded.Contains(a.Path)));
+            var identities = accepted.ToDictionary(m => m.Id, m => Identity(m, excluded));
+            var contributors = accepted.SelectMany(m => m.Assets.Where(a => !excluded.Contains(a.Path)).Select(a => (a.Path, Mod: m)))
+                .ToLookup(x => x.Path, x => x.Mod, StringComparer.Ordinal);
+            var grants = new Dictionary<(string, string, long, string, string, string), ReplacementConsent>();
+            foreach (var consent in consents)
+                if (!captured.Offered(consent) || grants.ContainsKey(consent.Identity))
+                    throw new IOException("Replacement consent was not offered or is duplicated; replan");
+                else grants.Add(consent.Identity, consent);
+            ReplacementDecision Approved(DeliveryAsset asset, DeliveryAsset actual)
             {
-                installed.TryGetValue(mod.Id, out var previous);
-                var expected = Candidate(catalog, previous, mod, asset, actual, identities[mod.Id]);
-                if (expected == null) return false;
-                var grant = consents.FirstOrDefault(item => item.Matches(expected));
-                return grant != null && used.Add(grant);
-            });
+                if (repair) return ReplacementDecision.Deny;
+                var backup = false;
+                foreach (var mod in contributors[asset.Path])
+                {
+                    var expected = Candidate(catalog, mod, asset, actual, transaction);
+                    if (expected == null || !grants.TryGetValue(expected.Identity, out var grant)) return ReplacementDecision.Deny;
+                    grants.Remove(expected.Identity);
+                    backup |= grant.KeepBackup;
+                }
+                return backup ? ReplacementDecision.BackupAndOverwrite : ReplacementDecision.Overwrite;
+            }
             transaction.PreflightWithConsent(incoming, retained.SelectMany(m => m.Files), state.Mods
                 .Where(m => confirmed.Contains(m.Id) || removed.Contains(m.Id)).SelectMany(m => m.Files).Where(f => !excluded.Contains(f.Path)), Approved, repair);
-            if (used.Count != consents.Count) throw new IOException("Replacement consent no longer matches the accepted update and installed original; replan");
+            if (grants.Count != 0) throw new IOException("Replacement consent no longer matches the accepted update and installed original; replan");
             var updatedMods = accepted.ToDictionary(m => m.Id, m =>
             {
                 installed.TryGetValue(m.Id, out var prior);
-                var records = m.Assets.Select(asset =>
+                var records = m.Assets.Where(asset => !excluded.Contains(asset.Path)).Select(asset =>
                 {
                     var record = transaction.Record(asset);
                     if (prior != null)
@@ -555,12 +578,14 @@ namespace Convoy
                 if (prior != null)
                 {
                     var paths = new HashSet<string>(records.Select(f => f.Path), StringComparer.Ordinal);
-                    records.AddRange(prior.Files.Where(f => SyncFiles.Configuration(f.Path) && !paths.Contains(f.Path)));
+                    records.AddRange(prior.Files.Where(f => (SyncFiles.Configuration(f.Path) || excluded.Contains(f.Path)) && !paths.Contains(f.Path)));
                 }
                 return new ModState { Id = m.Id, Version = m.Version, Manifest = identities[m.Id], Files = records };
             });
             var next = repair ? state.Mods.Select(m => updatedMods.TryGetValue(m.Id, out var update) ? update : m).ToList()
-                : retained.Concat(updatedMods.Values).ToList();
+                : retained.Select(m => new ModState { Id = m.Id, Version = m.Version, Manifest = m.Manifest, Files = m.Files.ToList() })
+                    .Concat(updatedMods.Values).ToList();
+            if (!repair) TransferExcludedEvidence(state.Mods, next, published, excluded);
             var skipped = new HashSet<long>(skippedModIds);
             if (!repair)
             {
@@ -579,6 +604,38 @@ namespace Convoy
             }, progress, cancel, changedState ? StateBytes(updated) : 0, force: repair);
             SendReport(result == SyncResult.UpToDate ? "up_to_date" : "updated", next, null);
             return result;
+        }
+
+        private static bool PruneExcludedOrphans(IReadOnlyCollection<ModState> mods,
+            IReadOnlyDictionary<long, CatalogMod> published, ISet<string> excluded)
+        {
+            var advertised = new HashSet<string>(mods.Where(m => published.ContainsKey(m.Id))
+                .SelectMany(m => published[m.Id].Assets).Select(a => a.Path), StringComparer.Ordinal);
+            var removed = 0;
+            foreach (var mod in mods)
+                removed += mod.Files.RemoveAll(f => excluded.Contains(f.Path) && !advertised.Contains(f.Path));
+            return removed != 0;
+        }
+
+        private static void TransferExcludedEvidence(IEnumerable<ModState> previous, IReadOnlyCollection<ModState> next,
+            IReadOnlyDictionary<long, CatalogMod> published, ISet<string> excluded)
+        {
+            PruneExcludedOrphans(next, published, excluded);
+            var evidence = previous.SelectMany(mod => mod.Files.Where(f => excluded.Contains(f.Path))
+                .Select(file => (mod.Id, File: file)))
+                .GroupBy(item => item.File.Path, StringComparer.Ordinal)
+                .ToDictionary(group => group.Key, group => group.OrderByDescending(item =>
+                    DeliveryManifest.Hex(item.File.Hash, 32) && item.File.Sha256 == null && item.File.Length != null)
+                    .ThenByDescending(item => item.File.Legacy != null).ThenBy(item => item.Id).First().File,
+                    StringComparer.Ordinal);
+            foreach (var mod in next)
+            {
+                if (!published.TryGetValue(mod.Id, out var catalogMod)) continue;
+                var paths = new HashSet<string>(mod.Files.Select(file => file.Path), StringComparer.Ordinal);
+                foreach (var asset in catalogMod.Assets)
+                    if (excluded.Contains(asset.Path) && paths.Add(asset.Path) && evidence.TryGetValue(asset.Path, out var record))
+                        mod.Files.Add(record);
+            }
         }
 
         private void RequireCurrent(Uri origin, DeliveryManifest catalog, SyncProgress? progress, CancellationToken cancel, FileDelivery.ManifestBudget? budget = null)

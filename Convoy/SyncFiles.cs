@@ -8,6 +8,8 @@ using System.Linq;
 
 namespace Convoy
 {
+    internal enum ReplacementDecision { Deny, Overwrite, BackupAndOverwrite }
+
     // Preflight the whole operation before granting any filesystem mutation authority.
     internal sealed class SyncFiles
     {
@@ -18,6 +20,7 @@ namespace Convoy
         private readonly HashSet<string> _verified = new HashSet<string>(StringComparer.Ordinal);
         private readonly List<string> _writes = new List<string>();
         private readonly Dictionary<string, string> _recovery = new Dictionary<string, string>(StringComparer.Ordinal);
+        private readonly HashSet<string> _approvedReplacements = new HashSet<string>(StringComparer.Ordinal);
         private readonly List<string> _verifiedRecovery = new List<string>();
         private const string RecoveryDirectory = "BepInEx/config/Convoy/recovery";
         private static readonly int LocalReadWorkers = Math.Max(1, Environment.ProcessorCount - 2);
@@ -67,7 +70,7 @@ namespace Convoy
         };
 
         internal static bool Owns(ModFileState file) => file.Owned ?? file.Path.StartsWith("BepInEx/", StringComparison.Ordinal);
-        internal static bool Configuration(string path) => path.StartsWith("BepInEx/config/", StringComparison.Ordinal);
+        internal static bool Configuration(string path) => path.StartsWith("BepInEx/config/", StringComparison.OrdinalIgnoreCase);
 
         internal SyncFiles(string root, IEnumerable<ModState> current) : this(root, current, default) { }
 
@@ -131,11 +134,17 @@ namespace Convoy
         internal SyncProgress? Progress { private get; set; }
         internal CancellationToken Cancel { private get; set; }
 
+        internal bool RequiresReplacement(DeliveryAsset incoming, DeliveryAsset? actual)
+        {
+            if (actual == null || actual.Same(incoming) || Configuration(incoming.Path)) return false;
+            return !_old.TryGetValue(incoming.Path, out var old) || !Owns(old) || !StoredMatches(actual, old);
+        }
+
         internal void Preflight(Dictionary<string, DeliveryAsset> incoming, IEnumerable<ModFileState> retained,
             IEnumerable<ModFileState> removed) => PreflightWithConsent(incoming, retained, removed, null, false);
 
         internal void PreflightWithConsent(Dictionary<string, DeliveryAsset> incoming, IEnumerable<ModFileState> retained,
-            IEnumerable<ModFileState> removed, Func<DeliveryAsset, DeliveryAsset, bool>? approved, bool repair)
+            IEnumerable<ModFileState> removed, Func<DeliveryAsset, DeliveryAsset, ReplacementDecision>? approved, bool repair)
             => PreflightCore(incoming, retained, removed, approved, repair, null);
 
         internal void PreflightVerifiedRepair(Dictionary<string, DeliveryAsset> incoming, IEnumerable<ModFileState> retained,
@@ -143,7 +152,7 @@ namespace Convoy
             => PreflightCore(incoming, retained, Array.Empty<ModFileState>(), null, true, approvedOwnedRepair);
 
         private void PreflightCore(Dictionary<string, DeliveryAsset> incoming, IEnumerable<ModFileState> retained,
-            IEnumerable<ModFileState> removed, Func<DeliveryAsset, DeliveryAsset, bool>? approved, bool repair,
+            IEnumerable<ModFileState> removed, Func<DeliveryAsset, DeliveryAsset, ReplacementDecision>? approved, bool repair,
             Func<DeliveryAsset, DeliveryAsset?, bool>? approvedOwnedRepair)
         {
             Progress?.SetPhase("Checking installed files");
@@ -206,16 +215,23 @@ namespace Convoy
                     if (file.Path != pair.Key || (!preserveConfig && (!StoredMatches(pair.Value, file)
                         || (exists && !matches && !verifiedRepair))))
                         throw new InvalidOperationException("Incoming asset conflicts with a retained mod: " + pair.Key);
-                if (exists && !matches && !preserveConfig && !verifiedRepair && (!owned || !oldMatches))
+                var replaced = false;
+                if (!verifiedRepair && RequiresReplacement(pair.Value, actual))
                 {
-                    if (kept.Contains(pair.Key) || approved?.Invoke(pair.Value, actual!) != true)
+                    if (kept.Contains(pair.Key))
                         throw new InvalidOperationException("Local file ownership conflict: " + pair.Key);
-                    _recovery.Add(pair.Key, RecoveryDirectory + "/" + Guid.NewGuid().ToString("N") + ".dll");
+                    var decision = approved?.Invoke(pair.Value, actual!) ?? ReplacementDecision.Deny;
+                    if (decision == ReplacementDecision.Deny)
+                        throw new InvalidOperationException("Local file ownership conflict: " + pair.Key);
+                    if (decision == ReplacementDecision.BackupAndOverwrite)
+                        _recovery.Add(pair.Key, RecoveryDirectory + "/" + Guid.NewGuid().ToString("N") + Path.GetExtension(pair.Key));
+                    _approvedReplacements.Add(pair.Key);
+                    replaced = true;
                 }
                 if (repair && !exists && old != null && !owned && !Configuration(pair.Key))
                     throw new InvalidOperationException("Missing unowned file; restore it or use normal sync: " + pair.Key);
                 // Existing configurations are user-controlled, even if previously tracked.
-                _ownership[pair.Key] = !Configuration(pair.Key) && (!exists ? !kept[pair.Key].Any(f => !Owns(f)) : owned && (oldMatches || verifiedRepair));
+                _ownership[pair.Key] = !Configuration(pair.Key) && (!exists ? !kept[pair.Key].Any(f => !Owns(f)) : replaced || owned && (oldMatches || verifiedRepair));
                 if (!preserveConfig)
                 {
                     _verified.Add(pair.Key);
@@ -301,7 +317,7 @@ namespace Convoy
         internal IEnumerable<string> RecoveryPaths => _recovery.Values;
         internal long RecoveryBytes => _recovery.Keys.Sum(path => checked(_observed[path]!.Length + 4096));
         internal long PendingRecoveryBytes => _verifiedRecovery.Count == _recovery.Count ? 0 : RecoveryBytes;
-        internal string? RecoveryNotice => _verifiedRecovery.Count == 0 ? null : "Original plugin backups: " + string.Join("; ", _verifiedRecovery);
+        internal string? RecoveryNotice => _verifiedRecovery.Count == 0 ? null : "Original file backups: " + string.Join("; ", _verifiedRecovery);
         internal IEnumerable<string> Writes => _writes;
         internal IEnumerable<string> Mutations => _writes.Concat(_deletes).Distinct(StringComparer.Ordinal);
         internal int RemovalCount => _deletes.Count;
@@ -372,6 +388,8 @@ namespace Convoy
                         throw new IOException("Recovery copy changed: " + Resolve(entry.Value));
                     identities.Add(entry.Value, before);
                 }
+                foreach (var path in _approvedReplacements)
+                    VerifyOriginal(path);
                 requirePublication();
                 requireStateAndOrigin();
                 foreach (var entry in identities)
@@ -393,7 +411,7 @@ namespace Convoy
         private void VerifyOriginal(string path)
         {
             if (Read(path)?.Same(_observed[path]!) != true)
-                throw new IOException("Approved plugin original changed: " + path);
+                throw new IOException("Approved file original changed: " + path);
         }
 
         private void CopyOriginal(string path, string recovery)
@@ -414,11 +432,11 @@ namespace Convoy
                     {
                         Cancel.ThrowIfCancellationRequested();
                         var read = source.Read(buffer, 0, (int)Math.Min(buffer.Length, remaining));
-                        if (read == 0) throw new IOException("Approved plugin shortened during backup: " + path);
+                        if (read == 0) throw new IOException("Approved file shortened during backup: " + path);
                         output.Write(buffer, 0, read);
                         remaining -= read;
                     }
-                    if (source.ReadByte() != -1) throw new IOException("Approved plugin grew during backup: " + path);
+                    if (source.ReadByte() != -1) throw new IOException("Approved file grew during backup: " + path);
                     output.Flush(true);
                 }
                 if (Read(recovery)?.Same(_observed[path]!) != true)
