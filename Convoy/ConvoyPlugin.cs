@@ -34,7 +34,9 @@ namespace Convoy
         private Vector2 _scrollPosition;
         private readonly HashSet<ReplacementConsent> _replacementChecked = new HashSet<ReplacementConsent>();
         private string? _replacementNotice;
-        private const float ReplacementRowHeight = 56f;
+        private readonly HashSet<ReplacementConsent> _replacementWithoutBackup = new HashSet<ReplacementConsent>();
+        private const string WithoutBackupWarning = "The original will not be retained after a successful sync.";
+        private const string SharedBackupNotice = "For shared files, one backup is kept if any selected contributor requests it.";
 
         // Execution phase
         private SyncProgress? _execProgress;
@@ -350,7 +352,7 @@ namespace Convoy
         {
             _groupCollapsed.Clear();
             _modChecked.Clear();
-            _replacementChecked.Clear();
+            ResetReplacementChoices(_replacementChecked, _replacementWithoutBackup);
             _scrollPosition = Vector2.zero;
 
             var slugs = plan.Installs.Concat(plan.Updates)
@@ -385,8 +387,9 @@ namespace Convoy
                     skippedModIds.Add(kvp.Key);
             }
 
-            var replacements = plan.Replacements.Where(r => confirmedModIds.Contains(r.ModId)).ToArray();
-            if (replacements.Any(r => !_replacementChecked.Contains(r))) return;
+            var candidates = plan.Replacements.Where(r => ReplacementSelected(r)).ToArray();
+            var replacements = BuildReplacementGrants(candidates, _replacementChecked, _replacementWithoutBackup);
+            if (replacements == null) return;
             StartExecution(confirmedModIds, skippedModIds, replacements);
         }
 
@@ -711,20 +714,7 @@ namespace Convoy
             }
 
             foreach (var replacement in plan.Replacements)
-            {
-                var active = ReplacementSelected(replacement);
-                var guiEnabled = GUI.enabled;
-                GUI.enabled = guiEnabled && active;
-                var checkedBefore = _replacementChecked.Contains(replacement);
-                var approved = GUI.Toggle(new Rect(0, y, innerWidth, LineHeight), checkedBefore,
-                    $"Back up and replace (mod {replacement.ModId})");
-                GUI.enabled = guiEnabled;
-                if (approved && active) _replacementChecked.Add(replacement);
-                else _replacementChecked.Remove(replacement);
-                var label = new GUIStyle(GUI.skin.label) { wordWrap = true };
-                GUI.Label(new Rect(IndentWidth, y + LineHeight, innerWidth - IndentWidth, ReplacementRowHeight - LineHeight), replacement.Path, label);
-                y += ReplacementRowHeight;
-            }
+                y = DrawReplacement(replacement, y, innerWidth);
             GUI.EndScrollView();
 
             float buttonY = panelY + panelHeight - buttonHeight;
@@ -765,7 +755,7 @@ namespace Convoy
             GUI.Label(new Rect(popupX + Padding, popupY + 50f, popupWidth - Padding * 2, 50f),
                 "Mods have been updated. Restart the game for changes to take effect.", msgStyle);
 
-            if (_replacementNotice != null && GUI.Button(new Rect(popupX + Padding, popupY + 100f, popupWidth - 2 * Padding, 30f), "Copy original plugin backup paths"))
+            if (_replacementNotice != null && GUI.Button(new Rect(popupX + Padding, popupY + 100f, popupWidth - 2 * Padding, 30f), "Copy original file backup paths"))
                 GUIUtility.systemCopyBuffer = _replacementNotice;
 
             const float btnWidth = 130f;
@@ -783,8 +773,60 @@ namespace Convoy
             }
         }
 
-        private bool ReplacementSelected(ReplacementConsent replacement) => _plan!.Updates.Any(m => m.Id == replacement.ModId && m.IsRequired)
-            || (_modChecked.TryGetValue(replacement.ModId, out var selected) && selected);
+        private bool ReplacementSelected(ReplacementConsent replacement) => ReplacementSelected(_plan!, _modChecked, replacement);
+
+        internal static bool ReplacementSelected(SyncPlan plan, IReadOnlyDictionary<long, bool> selectedMods, ReplacementConsent replacement) =>
+            plan.Installs.Concat(plan.Updates).Any(m => m.Id == replacement.ModId && m.IsRequired)
+            || (selectedMods.TryGetValue(replacement.ModId, out var selected) && selected);
+
+        internal static ReplacementConsent[]? BuildReplacementGrants(IReadOnlyList<ReplacementConsent> candidates,
+            HashSet<ReplacementConsent> approved, HashSet<ReplacementConsent> withoutBackup)
+        {
+            if (candidates.Any(r => !approved.Contains(r))) return null;
+            return candidates.Select(r => new ReplacementConsent(r.Origin, r.Generation, r.ModId,
+                r.Path, r.PriorXxh3_128, r.NextXxh3_128, !withoutBackup.Contains(r))).ToArray();
+        }
+
+        internal static void ResetReplacementChoices(HashSet<ReplacementConsent> approved, HashSet<ReplacementConsent> withoutBackup)
+        {
+            approved.Clear();
+            withoutBackup.Clear();
+        }
+
+        private static string ReplacementPathLabel(ReplacementConsent replacement) => $"{replacement.Path} (mod {replacement.ModId})";
+
+        private float DrawReplacement(ReplacementConsent replacement, float y, float width)
+        {
+            var label = new GUIStyle(GUI.skin.label) { wordWrap = true };
+            var textWidth = width - IndentWidth;
+            var active = ReplacementSelected(replacement);
+            var guiEnabled = GUI.enabled;
+            GUI.enabled = guiEnabled && active;
+            var pathText = ReplacementPathLabel(replacement);
+            var pathHeight = label.CalcHeight(new GUIContent(pathText), textWidth);
+            GUI.Label(new Rect(IndentWidth, y, textWidth, pathHeight), pathText, label);
+            y += pathHeight;
+            var approved = GUI.Toggle(new Rect(0, y, width, LineHeight), _replacementChecked.Contains(replacement),
+                "Overwrite this local file");
+            if (approved && active) _replacementChecked.Add(replacement);
+            else _replacementChecked.Remove(replacement);
+            y += LineHeight;
+            var keepBackup = GUI.Toggle(new Rect(0, y, width, LineHeight), !_replacementWithoutBackup.Contains(replacement),
+                "Keep a backup of the original");
+            if (active)
+            {
+                if (keepBackup) _replacementWithoutBackup.Remove(replacement);
+                else _replacementWithoutBackup.Add(replacement);
+            }
+            y += LineHeight;
+            var warningHeight = label.CalcHeight(new GUIContent(WithoutBackupWarning), textWidth);
+            if (!keepBackup) GUI.Label(new Rect(IndentWidth, y, textWidth, warningHeight), WithoutBackupWarning, label);
+            y += warningHeight;
+            var sharedHeight = label.CalcHeight(new GUIContent(SharedBackupNotice), textWidth);
+            GUI.Label(new Rect(IndentWidth, y, textWidth, sharedHeight), SharedBackupNotice, label);
+            GUI.enabled = guiEnabled;
+            return y + sharedHeight + 8f;
+        }
 
         private float CalculateContentHeight(SyncPlan plan)
         {
@@ -804,7 +846,16 @@ namespace Convoy
                 if (!(_groupCollapsed.ContainsKey("__removals") && _groupCollapsed["__removals"]))
                     height += plan.Removals.Count * LineHeight;
             }
-            return height + plan.Replacements.Count * ReplacementRowHeight;
+            var label = new GUIStyle(GUI.skin.label) { wordWrap = true };
+            var textWidth = PanelWidth - Padding * 2 - 20f - IndentWidth;
+            foreach (var replacement in plan.Replacements)
+            {
+                height += label.CalcHeight(new GUIContent(ReplacementPathLabel(replacement)), textWidth)
+                    + 2 * LineHeight
+                    + label.CalcHeight(new GUIContent(WithoutBackupWarning), textWidth)
+                    + label.CalcHeight(new GUIContent(SharedBackupNotice), textWidth) + 8f;
+            }
+            return height;
         }
 
         #endregion

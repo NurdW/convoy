@@ -411,7 +411,7 @@ namespace Convoy
         private void VerifyOriginal(string path)
         {
             if (Read(path)?.Same(_observed[path]!) != true)
-                throw new IOException("Approved plugin original changed: " + path);
+                throw new IOException("Approved file original changed: " + path);
         }
 
         private void CopyOriginal(string path, string recovery)
@@ -432,11 +432,11 @@ namespace Convoy
                     {
                         Cancel.ThrowIfCancellationRequested();
                         var read = source.Read(buffer, 0, (int)Math.Min(buffer.Length, remaining));
-                        if (read == 0) throw new IOException("Approved plugin shortened during backup: " + path);
+                        if (read == 0) throw new IOException("Approved file shortened during backup: " + path);
                         output.Write(buffer, 0, read);
                         remaining -= read;
                     }
-                    if (source.ReadByte() != -1) throw new IOException("Approved plugin grew during backup: " + path);
+                    if (source.ReadByte() != -1) throw new IOException("Approved file grew during backup: " + path);
                     output.Flush(true);
                 }
                 if (Read(recovery)?.Same(_observed[path]!) != true)

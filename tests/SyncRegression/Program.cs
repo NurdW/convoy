@@ -34,6 +34,85 @@ internal static class Program
     private const string LargeDigest = "8c5a2179ae9f1c910939aaa27d431ff2";
     private const int LargeLength = 64 * 1024 * 1024;
 
+    private static object? ConfirmationPolicy(string name, params object[] args)
+    {
+        var method = typeof(ConvoyPlugin).GetMethod(name, BindingFlags.Static | BindingFlags.NonPublic);
+        Check(method != null, "missing pure confirmation policy: " + name);
+        return method!.Invoke(null, args);
+    }
+
+    private static ReplacementConsent ConfirmationCandidate() =>
+        new ReplacementConsent("http://localhost:9190", "generation", Id, First, "prior", "next");
+
+    private static void ConfirmationSelection(string mode)
+    {
+        var plan = new SyncPlan();
+        var mod = new PlannedMod { Id = Id, IsRequired = mode != "optional" };
+        (mode == "update" ? plan.Updates : plan.Installs).Add(mod);
+        var selected = new Dictionary<long, bool> { [Id] = false };
+        var candidate = ConfirmationCandidate();
+        bool Active() => (bool)ConfirmationPolicy("ReplacementSelected", plan, selected, candidate)!;
+        Check(Active() == (mode != "optional"), "required install/update must require consent; unchecked optional must not");
+        if (mode != "optional")
+        {
+            Check(ConfirmationPolicy("BuildReplacementGrants", new[] { candidate },
+                new HashSet<ReplacementConsent>(), new HashSet<ReplacementConsent>()) == null,
+                "required conflict admitted without approval");
+            return;
+        }
+        selected[Id] = true;
+        Check(Active(), "checked optional conflict not selected");
+        selected[Id] = false;
+        Check(!Active(), "declined optional conflict still selected");
+        selected[Id] = true;
+        Check(Active(), "reselected optional conflict not selected");
+        var grants = ConfirmationPolicy("BuildReplacementGrants", new[] { candidate },
+            new HashSet<ReplacementConsent>(), new HashSet<ReplacementConsent> { candidate });
+        Check(grants == null, "optional reselection or backup toggle granted overwrite approval");
+        var declined = (ReplacementConsent[])ConfirmationPolicy("BuildReplacementGrants", Array.Empty<ReplacementConsent>(),
+            new HashSet<ReplacementConsent>(), new HashSet<ReplacementConsent> { candidate })!;
+        Check(declined.Length == 0, "declined optional conflict blocked unrelated work");
+    }
+
+    private static void ConfirmationGrants()
+    {
+        var candidate = ConfirmationCandidate();
+        var approved = new HashSet<ReplacementConsent>();
+        var withoutBackup = new HashSet<ReplacementConsent> { candidate };
+        Check(ConfirmationPolicy("BuildReplacementGrants", new[] { candidate }, approved, withoutBackup) == null,
+            "backup-off granted approval");
+        approved.Add(candidate);
+        foreach (var keep in new[] { false, true })
+        {
+            if (keep) withoutBackup.Clear();
+            var grants = (ReplacementConsent[])ConfirmationPolicy("BuildReplacementGrants", new[] { candidate }, approved, withoutBackup)!;
+            Check(grants.Length == 1, "wrong grant count");
+            var grant = grants[0];
+            Check(grant.Origin == "http://localhost:9190" && grant.Generation == "generation" && grant.ModId == Id
+                && grant.Path == First && grant.PriorXxh3_128 == "prior" && grant.NextXxh3_128 == "next"
+                && grant.KeepBackup == keep, "submitted grant lost identity or backup preference");
+            withoutBackup.Clear();
+            Check(grant.KeepBackup == keep && candidate.KeepBackup, "submitted choice or candidate mutated");
+        }
+        var unapproved = new ReplacementConsent("http://localhost:9190", "generation", Id + 1, First, "prior", "next");
+        Check(ConfirmationPolicy("BuildReplacementGrants", new[] { candidate, unapproved }, approved, withoutBackup) == null,
+            "partially approved shared contributors admitted");
+    }
+
+    private static void ConfirmationReset()
+    {
+        var candidate = ConfirmationCandidate();
+        var approved = new HashSet<ReplacementConsent> { candidate };
+        var withoutBackup = new HashSet<ReplacementConsent> { candidate };
+        ConfirmationPolicy("ResetReplacementChoices", approved, withoutBackup);
+        Check(approved.Count == 0 && withoutBackup.Count == 0, "fresh plan retained approval or backup-off choice");
+        Check(ConfirmationPolicy("BuildReplacementGrants", new[] { candidate }, approved, withoutBackup) == null,
+            "fresh plan inherited overwrite approval");
+        approved.Add(candidate);
+        var grants = (ReplacementConsent[])ConfirmationPolicy("BuildReplacementGrants", new[] { candidate }, approved, withoutBackup)!;
+        Check(grants.Single().KeepBackup, "fresh plan did not restore default-on backup");
+    }
+
     private static int Main()
     {
         var childRoot = Environment.GetEnvironmentVariable("CONVOY_CHILD_ROOT");
@@ -43,6 +122,11 @@ internal static class Program
         handler.GetField("SessionId")!.SetValue(null, "convoy-regression-fixture");
         var tests = new List<(string Name, Action<GameFixture> Run)>
         {
+            ("confirmation required install consent", g => ConfirmationSelection("install")),
+            ("confirmation required update consent", g => ConfirmationSelection("update")),
+            ("confirmation optional selection consent", g => ConfirmationSelection("optional")),
+            ("confirmation independent backup grants", g => ConfirmationGrants()),
+            ("confirmation fresh plan resets choices", g => ConfirmationReset()),
             ("verification missing file late arrival", g => g.VerificationLateArrival()),
             ("verification retained config history", g => g.VerificationConfigHistory(false)),
             ("verification legacy config history", g => g.VerificationConfigHistory(true)),
@@ -2098,7 +2182,10 @@ internal static class Program
             if (mode == "now-next") Write(path, "new bytes");
             var observed = ReadIfPresent(path);
             if (mode == "shared-missing") grants.RemoveAt(1);
-            if (shared && grants.Count > 1 && mode != "shared-missing")
+            if (mode == "shared-selected")
+                grants[0] = new ReplacementConsent(exact.Origin, exact.Generation, exact.ModId, exact.Path,
+                    exact.PriorXxh3_128, exact.NextXxh3_128);
+            if (shared && grants.Count > 1 && mode != "shared-missing" && mode != "shared-selected")
             {
                 var second = grants[1];
                 grants[1] = new ReplacementConsent(second.Origin, second.Generation, second.ModId, second.Path,
@@ -2119,20 +2206,36 @@ internal static class Program
                 File.WriteAllText(epoch, Guid.NewGuid().ToString("N"));
             }
             var ids = optional ? new List<long>() : shared ? new List<long> { Id, Id + 1 } : new List<long> { Id };
-            var result = _engine.ExecuteSync(plan, ids, new HashSet<long>(), grants);
+            var progress = new SyncProgress();
+            var result = _engine.ExecuteSync(plan, ids, new HashSet<long>(), grants, progress);
             if (mode == "shared-missing" || mode == "duplicate" || mode == "state" || mode == "epoch" || optional
                 || new[] { "origin", "generation", "mod", "path", "prior", "next", "edited", "missing", "now-next" }.Contains(mode))
             {
-                Check(result == SyncResult.Failed && ReadState() == before && ReadIfPresent(path) == observed
-                    && RecoveryCopies().Length == 0, "stale/surplus/incomplete approval mutated install");
+                var stateUnchanged = ReadState() == before;
+                var localUnchanged = ReadIfPresent(path) == observed;
+                var recoveryCount = RecoveryCopies().Length;
+                var expectedResult = mode == "epoch" ? SyncResult.Replan : SyncResult.Failed;
+                Check(result == expectedResult && stateUnchanged && localUnchanged && recoveryCount == 0,
+                    $"stale/surplus/incomplete approval rejected incorrectly: mode={mode}, result={result}, expected={expectedResult}, "
+                    + $"stateUnchanged={stateUnchanged}, localUnchanged={localUnchanged}, recoveryCount={recoveryCount}, error={progress.Error}");
+                if (mode == "epoch") Check(progress.Error?.Contains("game root updated; replan before applying") == true,
+                    "changed root epoch did not report its replan reason: " + progress.Error);
                 _server.ExpectObjects();
                 return;
             }
             var applied = mode == "bundle" ? SyncResult.Applied : SyncResult.RestartRequired;
             Check(result == applied && ReadIfPresent(path) == "new bytes", "approved conflict not applied: " + result);
-            Check(ConvoyState.Load().Mods.SelectMany(m => m.Files).Where(f => f.Path == path).All(f => f.Owned == true), "approved write not owned by all contributors");
+            var installed = ConvoyState.Load().Mods.OrderBy(m => m.Id).ToArray();
+            var expectedIds = shared ? new[] { Id, Id + 1 } : new[] { Id };
+            Check(installed.Select(m => m.Id).SequenceEqual(expectedIds)
+                && installed.All(m => m.Files.Count == 1 && m.Files[0].Path == path && m.Files[0].Owned == true),
+                "approved write not owned exactly once by each expected contributor");
             var expectedCopies = mode == "shared-all-off" ? 0 : 1;
-            Check(RecoveryCopies().Length == expectedCopies && (expectedCopies == 0 || (Path.GetExtension(RecoveryCopies()[0]) == Path.GetExtension(path) && File.ReadAllText(RecoveryCopies()[0]) == "local bytes")), "original backup choice was not applied");
+            var copies = RecoveryCopies();
+            Check(copies.Length == expectedCopies && (expectedCopies == 0 || (Path.GetExtension(copies[0]) == Path.GetExtension(path)
+                && File.ReadAllText(copies[0]) == "local bytes" && progress.Snapshot().Recovery!.Contains(copies[0]))),
+                "original backup choice or actual retained file path notice was not applied");
+            if (expectedCopies == 0) Check(progress.Snapshot().Recovery == null, "backup-off success reported a recovery notice");
             _server.ExpectObjects(Sha("new bytes"));
             next = new ManifestMod { Id = Id, Version = "next" }.Add(path, "later bytes");
             if (shared) _server.Publish(next, new ManifestMod { Id = Id + 1, Version = "next" }.Add(path, "later bytes"));
