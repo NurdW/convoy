@@ -48,8 +48,8 @@ namespace Convoy
             KeepBackup = keepBackup;
         }
 
-        internal bool Matches(ReplacementConsent other) => Origin == other.Origin && Generation == other.Generation
-            && ModId == other.ModId && Path == other.Path && PriorXxh3_128 == other.PriorXxh3_128 && NextXxh3_128 == other.NextXxh3_128;
+        internal (string, string, long, string, string, string) Identity =>
+            (Origin, Generation, ModId, Path, PriorXxh3_128, NextXxh3_128);
     }
 
     public class SyncPlan
@@ -62,6 +62,15 @@ namespace Convoy
             internal readonly Uri Origin;
             internal readonly ConvoyState.Snapshot Snapshot;
             internal readonly string Epoch;
+            private HashSet<(string, string, long, string, string, string)> _offered = new HashSet<(string, string, long, string, string, string)>();
+            private bool _sealed;
+            internal void SealOffers(IEnumerable<ReplacementConsent> offers)
+            {
+                if (_sealed) throw new InvalidOperationException("Plan offers already captured");
+                _offered = new HashSet<(string, string, long, string, string, string)>(offers.Select(o => o.Identity));
+                _sealed = true;
+            }
+            internal bool Offered(ReplacementConsent offer) => _sealed && _offered.Contains(offer.Identity);
 
             internal ExecutionInput(DeliveryManifest catalog, Uri origin, ConvoyState.Snapshot snapshot, string epoch)
             { Catalog = catalog; Origin = origin; Snapshot = snapshot; Epoch = epoch; }
@@ -238,6 +247,7 @@ namespace Convoy
                         if (replacement != null) replacements.Add(replacement);
                     }
                 }
+            plan.Captured!.SealOffers(replacements);
             plan.Replacements = replacements.AsReadOnly();
             foreach (var mod in current.Values.Where(m => !plan.WantedMods.ContainsKey(m.Id)))
             {
@@ -528,7 +538,11 @@ namespace Convoy
             var identities = accepted.ToDictionary(m => m.Id, m => Identity(m, excluded));
             var contributors = accepted.SelectMany(m => m.Assets.Where(a => !excluded.Contains(a.Path)).Select(a => (a.Path, Mod: m)))
                 .ToLookup(x => x.Path, x => x.Mod, StringComparer.Ordinal);
-            var used = new HashSet<ReplacementConsent>();
+            var grants = new Dictionary<(string, string, long, string, string, string), ReplacementConsent>();
+            foreach (var consent in consents)
+                if (!captured.Offered(consent) || grants.ContainsKey(consent.Identity))
+                    throw new IOException("Replacement consent was not offered or is duplicated; replan");
+                else grants.Add(consent.Identity, consent);
             ReplacementDecision Approved(DeliveryAsset asset, DeliveryAsset actual)
             {
                 if (repair) return ReplacementDecision.Deny;
@@ -536,15 +550,15 @@ namespace Convoy
                 foreach (var mod in contributors[asset.Path])
                 {
                     var expected = Candidate(catalog, mod, asset, actual, transaction);
-                    var grant = expected == null ? null : consents.FirstOrDefault(item => item.Matches(expected));
-                    if (grant == null || !used.Add(grant)) return ReplacementDecision.Deny;
+                    if (expected == null || !grants.TryGetValue(expected.Identity, out var grant)) return ReplacementDecision.Deny;
+                    grants.Remove(expected.Identity);
                     backup |= grant.KeepBackup;
                 }
                 return backup ? ReplacementDecision.BackupAndOverwrite : ReplacementDecision.Overwrite;
             }
             transaction.PreflightWithConsent(incoming, retained.SelectMany(m => m.Files), state.Mods
                 .Where(m => confirmed.Contains(m.Id) || removed.Contains(m.Id)).SelectMany(m => m.Files).Where(f => !excluded.Contains(f.Path)), Approved, repair);
-            if (used.Count != consents.Count) throw new IOException("Replacement consent no longer matches the accepted update and installed original; replan");
+            if (grants.Count != 0) throw new IOException("Replacement consent no longer matches the accepted update and installed original; replan");
             var updatedMods = accepted.ToDictionary(m => m.Id, m =>
             {
                 installed.TryGetValue(m.Id, out var prior);
@@ -567,7 +581,9 @@ namespace Convoy
                 return new ModState { Id = m.Id, Version = m.Version, Manifest = identities[m.Id], Files = records };
             });
             var next = repair ? state.Mods.Select(m => updatedMods.TryGetValue(m.Id, out var update) ? update : m).ToList()
-                : retained.Concat(updatedMods.Values).ToList();
+                : retained.Select(m => new ModState { Id = m.Id, Version = m.Version, Manifest = m.Manifest, Files = m.Files.ToList() })
+                    .Concat(updatedMods.Values).ToList();
+            if (!repair) TransferExcludedEvidence(state.Mods, next, published, excluded, removed);
             var skipped = new HashSet<long>(skippedModIds);
             if (!repair)
             {
@@ -586,6 +602,31 @@ namespace Convoy
             }, progress, cancel, changedState ? StateBytes(updated) : 0, force: repair);
             SendReport(result == SyncResult.UpToDate ? "up_to_date" : "updated", next, null);
             return result;
+        }
+
+        private static void TransferExcludedEvidence(IEnumerable<ModState> previous, IReadOnlyCollection<ModState> next,
+            IReadOnlyDictionary<long, CatalogMod> published, ISet<string> excluded, ISet<long> removed)
+        {
+            var advertised = new HashSet<string>(next.Where(m => published.ContainsKey(m.Id))
+                .SelectMany(m => published[m.Id].Assets).Select(a => a.Path), StringComparer.Ordinal);
+            var orphaned = new HashSet<string>(previous.Where(m => removed.Contains(m.Id)).SelectMany(m => m.Files)
+                .Where(f => excluded.Contains(f.Path) && !advertised.Contains(f.Path)).Select(f => f.Path), StringComparer.Ordinal);
+            foreach (var mod in next) mod.Files.RemoveAll(f => orphaned.Contains(f.Path));
+            var evidence = previous.SelectMany(mod => mod.Files.Where(f => excluded.Contains(f.Path))
+                .Select(file => (mod.Id, File: file)))
+                .GroupBy(item => item.File.Path, StringComparer.Ordinal)
+                .ToDictionary(group => group.Key, group => group.OrderByDescending(item =>
+                    DeliveryManifest.Hex(item.File.Hash, 32) && item.File.Sha256 == null && item.File.Length != null)
+                    .ThenByDescending(item => item.File.Legacy != null).ThenBy(item => item.Id).First().File,
+                    StringComparer.Ordinal);
+            foreach (var mod in next)
+            {
+                if (!published.TryGetValue(mod.Id, out var catalogMod)) continue;
+                var paths = new HashSet<string>(mod.Files.Select(file => file.Path), StringComparer.Ordinal);
+                foreach (var asset in catalogMod.Assets)
+                    if (excluded.Contains(asset.Path) && paths.Add(asset.Path) && evidence.TryGetValue(asset.Path, out var record))
+                        mod.Files.Add(record);
+            }
         }
 
         private void RequireCurrent(Uri origin, DeliveryManifest catalog, SyncProgress? progress, CancellationToken cancel, FileDelivery.ManifestBudget? budget = null)

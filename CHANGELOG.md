@@ -11,6 +11,9 @@
 
 ### Fixed
 
+- Reject replayed overwrite approvals unless their exact identity was offered by the captured plan, and reject duplicate or unused approvals before mutation.
+- Preserve excluded-file current ownership evidence when its contributor changes: retain the survivor's own record or select one intact prior record deterministically. If no surviving contributor advertises the path, leave its bytes untouched but stop tracking it.
+- Make original recovery paths copyable from the F10 Status panel, including bundle-only updates and multiple backups.
 - Preserve files that appear at previously missing destinations after the final sync check instead of backing them up and overwriting them during apply.
 - Keep preserved or legacy configuration records from blocking verification repair of otherwise-current non-configuration files.
 

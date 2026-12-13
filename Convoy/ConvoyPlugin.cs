@@ -387,7 +387,8 @@ namespace Convoy
                     skippedModIds.Add(kvp.Key);
             }
 
-            var candidates = plan.Replacements.Where(r => ReplacementSelected(r)).ToArray();
+            var required = RequiredIds(plan);
+            var candidates = plan.Replacements.Where(r => ReplacementSelectedFromRequired(required, _modChecked, r)).ToArray();
             var replacements = BuildReplacementGrants(candidates, _replacementChecked, _replacementWithoutBackup);
             if (replacements == null) return;
             StartExecution(confirmedModIds, skippedModIds, replacements);
@@ -622,7 +623,14 @@ namespace Convoy
         {
             var plan = _plan!;
 
-            float contentHeight = CalculateContentHeight(plan);
+            float innerWidth = PanelWidth - Padding * 2 - 20f;
+            var required = RequiredIds(plan);
+            var label = new GUIStyle(GUI.skin.label) { wordWrap = true };
+            var textWidth = innerWidth - IndentWidth;
+            var warningHeight = label.CalcHeight(new GUIContent(WithoutBackupWarning), textWidth);
+            var sharedHeight = label.CalcHeight(new GUIContent(SharedBackupNotice), textWidth);
+            var pathHeights = plan.Replacements.Select(r => label.CalcHeight(new GUIContent(ReplacementPathLabel(r)), textWidth)).ToArray();
+            float contentHeight = CalculateContentHeight(plan, pathHeights, warningHeight, sharedHeight);
             float titleHeight = 40f;
             float buttonHeight = 44f;
             float panelHeight = Math.Min(contentHeight + titleHeight + buttonHeight + Padding * 2, PanelMaxHeight);
@@ -636,7 +644,6 @@ namespace Convoy
             float scrollTop = panelY + Padding + titleHeight;
             float scrollHeight = panelHeight - titleHeight - buttonHeight - Padding * 2;
             var scrollViewRect = new Rect(panelX + Padding, scrollTop, PanelWidth - Padding * 2, scrollHeight);
-            float innerWidth = PanelWidth - Padding * 2 - 20f;
             var scrollContentRect = new Rect(0, 0, innerWidth, contentHeight);
             _scrollPosition = GUI.BeginScrollView(scrollViewRect, _scrollPosition, scrollContentRect);
 
@@ -713,8 +720,8 @@ namespace Convoy
                 }
             }
 
-            foreach (var replacement in plan.Replacements)
-                y = DrawReplacement(replacement, y, innerWidth);
+            for (var i = 0; i < plan.Replacements.Count; i++)
+                y = DrawReplacement(plan.Replacements[i], y, innerWidth, label, pathHeights[i], warningHeight, sharedHeight, required);
             GUI.EndScrollView();
 
             float buttonY = panelY + panelHeight - buttonHeight;
@@ -724,7 +731,7 @@ namespace Convoy
             float buttonStartX = panelX + (PanelWidth - buttonsWidth) / 2f;
 
             var confirmEnabled = GUI.enabled;
-            GUI.enabled = confirmEnabled && !plan.Replacements.Any(r => ReplacementSelected(r) && !_replacementChecked.Contains(r));
+            GUI.enabled = confirmEnabled && !plan.Replacements.Any(r => ReplacementSelectedFromRequired(required, _modChecked, r) && !_replacementChecked.Contains(r));
             if (GUI.Button(new Rect(buttonStartX, buttonY, buttonWidth, 32f), "Confirm"))
                 OnConfirm();
             GUI.enabled = confirmEnabled;
@@ -773,11 +780,11 @@ namespace Convoy
             }
         }
 
-        private bool ReplacementSelected(ReplacementConsent replacement) => ReplacementSelected(_plan!, _modChecked, replacement);
+        private static HashSet<long> RequiredIds(SyncPlan plan) => new HashSet<long>(
+            plan.Installs.Concat(plan.Updates).Where(m => m.IsRequired).Select(m => m.Id));
 
-        internal static bool ReplacementSelected(SyncPlan plan, IReadOnlyDictionary<long, bool> selectedMods, ReplacementConsent replacement) =>
-            plan.Installs.Concat(plan.Updates).Any(m => m.Id == replacement.ModId && m.IsRequired)
-            || (selectedMods.TryGetValue(replacement.ModId, out var selected) && selected);
+        internal static bool ReplacementSelectedFromRequired(ISet<long> required, IReadOnlyDictionary<long, bool> selectedMods, ReplacementConsent replacement) =>
+            required.Contains(replacement.ModId) || (selectedMods.TryGetValue(replacement.ModId, out var selected) && selected);
 
         internal static ReplacementConsent[]? BuildReplacementGrants(IReadOnlyList<ReplacementConsent> candidates,
             HashSet<ReplacementConsent> approved, HashSet<ReplacementConsent> withoutBackup)
@@ -795,15 +802,14 @@ namespace Convoy
 
         private static string ReplacementPathLabel(ReplacementConsent replacement) => $"{replacement.Path} (mod {replacement.ModId})";
 
-        private float DrawReplacement(ReplacementConsent replacement, float y, float width)
+        private float DrawReplacement(ReplacementConsent replacement, float y, float width, GUIStyle label,
+            float pathHeight, float warningHeight, float sharedHeight, ISet<long> required)
         {
-            var label = new GUIStyle(GUI.skin.label) { wordWrap = true };
             var textWidth = width - IndentWidth;
-            var active = ReplacementSelected(replacement);
+            var active = ReplacementSelectedFromRequired(required, _modChecked, replacement);
             var guiEnabled = GUI.enabled;
             GUI.enabled = guiEnabled && active;
             var pathText = ReplacementPathLabel(replacement);
-            var pathHeight = label.CalcHeight(new GUIContent(pathText), textWidth);
             GUI.Label(new Rect(IndentWidth, y, textWidth, pathHeight), pathText, label);
             y += pathHeight;
             var approved = GUI.Toggle(new Rect(0, y, width, LineHeight), _replacementChecked.Contains(replacement),
@@ -819,16 +825,14 @@ namespace Convoy
                 else _replacementWithoutBackup.Add(replacement);
             }
             y += LineHeight;
-            var warningHeight = label.CalcHeight(new GUIContent(WithoutBackupWarning), textWidth);
             if (!keepBackup) GUI.Label(new Rect(IndentWidth, y, textWidth, warningHeight), WithoutBackupWarning, label);
             y += warningHeight;
-            var sharedHeight = label.CalcHeight(new GUIContent(SharedBackupNotice), textWidth);
             GUI.Label(new Rect(IndentWidth, y, textWidth, sharedHeight), SharedBackupNotice, label);
             GUI.enabled = guiEnabled;
             return y + sharedHeight + 8f;
         }
 
-        private float CalculateContentHeight(SyncPlan plan)
+        private float CalculateContentHeight(SyncPlan plan, float[] pathHeights, float warningHeight, float sharedHeight)
         {
             float height = 0;
             var allMods = plan.Installs.Concat(plan.Updates);
@@ -846,15 +850,8 @@ namespace Convoy
                 if (!(_groupCollapsed.ContainsKey("__removals") && _groupCollapsed["__removals"]))
                     height += plan.Removals.Count * LineHeight;
             }
-            var label = new GUIStyle(GUI.skin.label) { wordWrap = true };
-            var textWidth = PanelWidth - Padding * 2 - 20f - IndentWidth;
-            foreach (var replacement in plan.Replacements)
-            {
-                height += label.CalcHeight(new GUIContent(ReplacementPathLabel(replacement)), textWidth)
-                    + 2 * LineHeight
-                    + label.CalcHeight(new GUIContent(WithoutBackupWarning), textWidth)
-                    + label.CalcHeight(new GUIContent(SharedBackupNotice), textWidth) + 8f;
-            }
+            foreach (var pathHeight in pathHeights)
+                height += pathHeight + 2 * LineHeight + warningHeight + sharedHeight + 8f;
             return height;
         }
 

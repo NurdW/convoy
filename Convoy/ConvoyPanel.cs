@@ -312,6 +312,8 @@ namespace Convoy
             }
         }
 
+        internal static string? RecoveryToCopy(string? recovery) => string.IsNullOrEmpty(recovery) ? null : recovery;
+
         private void DrawStatusTab(float panelX, float top, float height)
         {
             float innerWidth = PanelWidth - Padding * 2;
@@ -345,7 +347,8 @@ namespace Convoy
                     lines.Add(("Error", _outcome.Error!, _redValueStyle!));
             }
 
-            float headerHeight = lines.Count * LineHeight + 8f;
+            var recoveryToCopy = RecoveryToCopy(_outcome?.Recovery);
+            float headerHeight = lines.Count * LineHeight + 8f + (recoveryToCopy == null ? 0f : LineHeight);
 
             // Mod listing
             float modListHeight = CalculateModListHeight();
@@ -363,6 +366,12 @@ namespace Convoy
             {
                 GUI.Label(new Rect(0, y, labelWidth, LineHeight), label, _infoStyle!);
                 GUI.Label(new Rect(labelWidth, y, innerWidth - labelWidth - 20f, LineHeight), value, style);
+                y += LineHeight;
+            }
+            if (recoveryToCopy != null)
+            {
+                if (GUI.Button(new Rect(0, y, innerWidth - 20f, LineHeight), "Copy original file backup paths"))
+                    GUIUtility.systemCopyBuffer = recoveryToCopy;
                 y += LineHeight;
             }
             y += 8f;

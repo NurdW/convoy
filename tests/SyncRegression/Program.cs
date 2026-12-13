@@ -51,7 +51,8 @@ internal static class Program
         (mode == "update" ? plan.Updates : plan.Installs).Add(mod);
         var selected = new Dictionary<long, bool> { [Id] = false };
         var candidate = ConfirmationCandidate();
-        bool Active() => (bool)ConfirmationPolicy("ReplacementSelected", plan, selected, candidate)!;
+        var required = new HashSet<long>(plan.Installs.Concat(plan.Updates).Where(m => m.IsRequired).Select(m => m.Id));
+        bool Active() => (bool)ConfirmationPolicy("ReplacementSelectedFromRequired", required, selected, candidate)!;
         Check(Active() == (mode != "optional"), "required install/update must require consent; unchecked optional must not");
         if (mode != "optional")
         {
@@ -99,6 +100,16 @@ internal static class Program
             "partially approved shared contributors admitted");
     }
 
+    private static void RecoveryCopyPolicy()
+    {
+        var method = typeof(ConvoyPanel).GetMethod("RecoveryToCopy", BindingFlags.Static | BindingFlags.NonPublic);
+        Check(method != null, "missing status recovery copy policy");
+        Check(method!.Invoke(null, new object?[] { null }) == null && method.Invoke(null, new object?[] { "" }) == null,
+            "empty recovery enabled copying");
+        const string recovery = "Original file backups: bundle → backup1; plugin → backup2";
+        Check((string?)method.Invoke(null, new object?[] { recovery }) == recovery, "copy omitted recovery mappings");
+    }
+
     private static void ConfirmationReset()
     {
         var candidate = ConfirmationCandidate();
@@ -122,6 +133,21 @@ internal static class Program
         handler.GetField("SessionId")!.SetValue(null, "convoy-regression-fixture");
         var tests = new List<(string Name, Action<GameFixture> Run)>
         {
+            ("replay old consent through unchanged plan", g => g.ReplayOldConsent()),
+            ("duplicate consent backup choices rejected", g => g.DuplicateBackupConsent()),
+            ("missing sibling permits offered overwrite", g => g.MissingSiblingConsent()),
+            ("excluded migration owned", g => g.ExcludedMigration("owned", true)),
+            ("excluded migration unowned", g => g.ExcludedMigration("unowned", true)),
+            ("excluded migration modified", g => g.ExcludedMigration("modified", true)),
+            ("excluded migration no contributor", g => g.ExcludedMigration("owned", false)),
+            ("excluded migration no contributor unowned", g => g.ExcludedMigration("unowned", false)),
+            ("excluded migration no contributor modified", g => g.ExcludedMigration("modified", false)),
+            ("excluded orphan with surviving old record", g => g.ExcludedOrphanSurvivor()),
+            ("excluded migration deterministic lineage", g => g.ExcludedLineage("order")),
+            ("excluded migration survivor lineage", g => g.ExcludedLineage("survivor")),
+            ("excluded migration proof priority", g => g.ExcludedLineage("proof")),
+            ("excluded migration legacy priority", g => g.ExcludedLineage("legacy")),
+            ("status recovery copy policy", g => RecoveryCopyPolicy()),
             ("confirmation required install consent", g => ConfirmationSelection("install")),
             ("confirmation required update consent", g => ConfirmationSelection("update")),
             ("confirmation optional selection consent", g => ConfirmationSelection("optional")),
@@ -2317,6 +2343,74 @@ internal static class Program
             }
         }
 
+        public void ExcludedMigration(string mode, bool contributor)
+        {
+            Fresh();
+            const string path = "BepInEx/plugins/fixture/migrating.txt";
+            if (mode == "unowned") Write(path, "original bytes");
+            _server.Publish(Required().Add(path, "original bytes"));
+            Check(Run() == SyncResult.RestartRequired, "migration setup failed");
+            if (mode == "modified") Write(path, "local edit");
+            var local = ReadIfPresent(path);
+            var evidence = JsonConvert.SerializeObject(ConvoyState.Load().Mods.Single().Files.Single(f => f.Path == path));
+            var replacement = new ManifestMod { Id = Id + 1, Version = "migration" }.Add(First, "new sibling");
+            if (contributor) replacement.Add(path, "excluded incoming");
+            _server.Publish(replacement);
+            _server.Edit((doc, _) => doc["exclusions"] = new JArray(path), null);
+            Check(Run() == SyncResult.RestartRequired && ReadIfPresent(path) == local && ReadIfPresent(First) == "new sibling",
+                "migration lost protected bytes or sibling");
+            var record = ConvoyState.Load().Mods.Single().Files.SingleOrDefault(f => f.Path == path);
+            Check(contributor ? JsonConvert.SerializeObject(record) == evidence : record == null,
+                "migration did not preserve original evidence or untrack orphan");
+            _server.Publish(new ManifestMod { Id = Id + 1, Version = "migration" }.Add(First, "new sibling"));
+            Check(Run() != SyncResult.Failed, "exclusion end failed");
+            Check(ReadIfPresent(path) == (contributor && mode == "owned" ? null : local),
+                "exclusion end violated retirement policy");
+        }
+
+        public void ExcludedOrphanSurvivor()
+        {
+            Fresh();
+            const string path = "BepInEx/plugins/fixture/orphan.txt";
+            _server.Publish(Required().Add(path, "original"));
+            Check(Run() == SyncResult.RestartRequired, "orphan setup failed");
+            var state = ConvoyState.Load();
+            var record = state.Mods.Single().Files.Single(f => f.Path == path);
+            state.Mods.Add(new ModState { Id = Id + 1, Version = "old", Files = { record } });
+            state.Save();
+            _server.Publish(new ManifestMod { Id = Id + 1, Version = "new" }.Add(First, "sibling"));
+            _server.Edit((doc, _) => doc["exclusions"] = new JArray(path), null);
+            Check(Run() == SyncResult.RestartRequired && ReadIfPresent(path) == "original", "orphan bytes changed");
+            Check(!ConvoyState.Load().Mods.Single().Files.Any(f => f.Path == path), "unadvertised orphan remained tracked");
+        }
+
+        public void ExcludedLineage(string mode)
+        {
+            Fresh();
+            const string path = "BepInEx/plugins/fixture/lineage.txt";
+            _server.Publish(Required().Add(path, "original"));
+            Check(Run() == SyncResult.RestartRequired, "lineage setup failed");
+            var state = ConvoyState.Load();
+            var original = state.Mods.Single().Files.Single(f => f.Path == path);
+            var duplicate = JsonConvert.DeserializeObject<ModFileState>(JsonConvert.SerializeObject(original))!;
+            original.Legacy = new LegacyFileBaseline { Hash = "first-history" };
+            duplicate.Legacy = new LegacyFileBaseline { Hash = "second-history" };
+            if (mode == "proof") { original.Length = null; original.Sha256 = new string('a', 64); }
+            if (mode == "legacy") original.Legacy = null;
+            state.Mods.Add(new ModState { Id = Id + 1, Version = "old", Files = { duplicate } });
+            if (mode == "survivor") state.Mods.Add(new ModState { Id = Id + 2, Version = "old", Files = {
+                JsonConvert.DeserializeObject<ModFileState>(JsonConvert.SerializeObject(duplicate))! } });
+            state.Mods.Reverse();
+            state.Save();
+            var replacement = new ManifestMod { Id = Id + 2, Version = "new" }.Add(First, "sibling").Add(path, "excluded");
+            _server.Publish(replacement);
+            _server.Edit((doc, _) => doc["exclusions"] = new JArray(path), null);
+            Check(Run() == SyncResult.RestartRequired, "lineage migration failed");
+            var actual = ConvoyState.Load().Mods.Single().Files.Single(f => f.Path == path);
+            Check(JsonConvert.SerializeObject(actual) == JsonConvert.SerializeObject(mode == "order" ? original : duplicate),
+                "lineage choice was not intact, deterministic, or survivor preferred");
+        }
+
         public void ExclusionRetirement(string mode)
         {
             Fresh();
@@ -2542,6 +2636,61 @@ internal static class Program
                 "external token did not cancel repair at publication");
             Check(ReadState() == baseline && ReadIfPresent(Bundle) == null, "cancelled repair wrote files/state");
             _server.ExpectObjects(bundlesOnly ? new[] { Sha("bundle bytes") } : new[] { Abc, Sha("bundle bytes") });
+        }
+
+        public void DuplicateBackupConsent()
+        {
+            Fresh();
+            Write(First, "local bytes");
+            _server.Publish(Required());
+            var plan = Plan();
+            var grant = plan.Replacements.Single();
+            var other = new ReplacementConsent(grant.Origin, grant.Generation, grant.ModId, grant.Path,
+                grant.PriorXxh3_128, grant.NextXxh3_128, false);
+            var before = ReadIfPresent(First);
+            _server.ClearRequests();
+            Check(_engine.ExecuteSync(plan, new List<long> { Id }, new HashSet<long>(), new[] { grant, other }) == SyncResult.Failed,
+                "duplicate identity with different backup choice accepted");
+            Check(ReadIfPresent(First) == before && !File.Exists(StateFile) && RecoveryCopies().Length == 0,
+                "duplicate consent mutated bytes, state or recovery");
+            _server.ExpectObjects();
+        }
+
+        public void MissingSiblingConsent()
+        {
+            Fresh();
+            _server.Publish(Required().Add(Second, "sibling"));
+            Check(Run() == SyncResult.RestartRequired, "fixture install failed");
+            File.Delete(Path.Combine(_root, Second));
+            Write(First, "local modification");
+            var plan = Plan();
+            Check(plan.Updates.Count == 1 && plan.Replacements.Count == 1, "missing sibling did not offer modified original");
+            Check(_engine.ExecuteSync(plan, new List<long> { Id }, new HashSet<long>(), plan.Replacements) == SyncResult.RestartRequired
+                && ReadIfPresent(First) == "abc" && ReadIfPresent(Second) == "sibling", "legitimate offered replacement rejected");
+        }
+
+        public void ReplayOldConsent()
+        {
+            Fresh();
+            Write(First, "original local bytes");
+            _server.Publish(Required());
+            var initial = Plan();
+            var grant = initial.Replacements.Single();
+            Check(_engine.ExecuteSync(initial, new List<long> { Id }, new HashSet<long>(), new[] { grant }) == SyncResult.RestartRequired,
+                "fixture replacement failed");
+            Write(First, "original local bytes");
+            var fresh = Plan();
+            Check(fresh.Replacements.Count == 0 && fresh.Installs.Count == 0 && fresh.Updates.Count == 0, "fresh plan was not unchanged");
+            var before = ReadState();
+            var copies = RecoveryCopies().Length;
+            fresh.Installs = new List<PlannedMod> { new PlannedMod { Id = Id, IsRequired = true } };
+            fresh.Updates = new List<PlannedMod>(fresh.Installs);
+            _server.ClearRequests();
+            var result = _engine.ExecuteSync(fresh, new List<long> { Id }, new HashSet<long>(), new[] { grant });
+            Check(result == SyncResult.Failed, "old consent authorized an unplanned overwrite");
+            Check(ReadState() == before && ReadIfPresent(First) == "original local bytes" && RecoveryCopies().Length == copies,
+                "rejected replay changed state, bytes, or recovery");
+            _server.ExpectObjects();
         }
 
         public void SwappedPlan(bool origin)
