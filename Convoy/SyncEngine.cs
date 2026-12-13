@@ -218,8 +218,10 @@ namespace Convoy
                     var row = new PlannedMod { Id = mod.Id, Name = mod.Name, Version = mod.Version,
                         GroupName = group.Name, GroupSlug = group.Slug, IsRequired = required, OldVersion = existing?.Version };
                     var nextIdentity = existing == null ? null : Identity(mod, excluded);
+                    var publishedPaths = new HashSet<string>(mod.Assets.Select(a => a.Path), StringComparer.Ordinal);
                     if (existing == null) plan.Installs.Add(row);
                     else if (existing.Version != mod.Version || existing.Manifest != nextIdentity
+                        || existing.Files.Any(f => !SyncFiles.Configuration(f.Path) && !excluded.Contains(f.Path) && !publishedPaths.Contains(f.Path))
                         || mod.Assets.Any(a => !excluded.Contains(a.Path) && !File.Exists(files.Resolve(a.Path))))
                     {
                         plan.Updates.Add(row);

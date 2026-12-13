@@ -239,6 +239,8 @@ internal static class Program
             tests.Add(("excluded inventory overlap " + mode, g => g.ExcludedOverlap(mode)));
         foreach (var mode in new[] { "owned", "unowned", "untracked" })
             tests.Add(("uppercase configuration protected " + mode, g => g.UppercaseConfiguration(mode)));
+        foreach (var mode in new[] { "owned", "unowned", "modified" })
+            tests.Add(("removed exclusion retires absent asset " + mode, g => g.ExclusionRetirement(mode)));
         foreach (var mode in new[] { "config", "shared-retained", "forged-removal", "full-repair", "bundle-repair" })
             tests.Add(("task5 forbidden recovery " + mode, g => g.ForbiddenRecovery(mode)));
         foreach (var mode in new[] { "client", "bundle", "config", "missing-mod", "missing-record", "legacy" })
@@ -2139,6 +2141,49 @@ internal static class Program
                 Check(reenabled.Updates.Count == 1 && reenabled.Replacements.Single().Path == path,
                     "removing exclusion did not reconsider newly eligible inventory");
             }
+        }
+
+        public void ExclusionRetirement(string mode)
+        {
+            Fresh();
+            const string path = "BepInEx/plugins/fixture/retiring.txt";
+            if (mode == "unowned") Write(path, "original bytes");
+            _server.Publish(Required().Add(path, "original bytes").Add(Bundle, "eligible bundle"));
+            Check(Run() == SyncResult.RestartRequired, "retirement fixture setup failed");
+            if (mode == "modified") Write(path, "local edit");
+            var local = ReadIfPresent(path);
+            var record = JsonConvert.SerializeObject(ConvoyState.Load().Mods.Single().Files.Single(f => f.Path == path));
+            _server.Publish(new ManifestMod { Id = Id, Version = "same-version" }.Add(First, "abc")
+                .Add(path, "excluded defaults").Add(Bundle, "eligible bundle"));
+            _server.Edit((doc, _) => doc["exclusions"] = new JArray(path), null);
+            var excluded = Plan();
+            Check(excluded.Replacements.Count == 0 && Run(excluded) == SyncResult.UpToDate
+                && ReadIfPresent(path) == local
+                && JsonConvert.SerializeObject(ConvoyState.Load().Mods.Single().Files.Single(f => f.Path == path)) == record,
+                "excluded original or ownership evidence changed");
+            _server.ExpectObjects();
+            _server.Publish(new ManifestMod { Id = Id, Version = "same-version" }.Add(First, "abc").Add(Bundle, "eligible bundle"));
+            var plan = Plan();
+            Check(plan.Updates.Count == 1 && plan.Updates.Single().Id == Id && plan.Replacements.Count == 0,
+                "same-version removal of exclusion and asset did not plan retirement");
+            Check(Run(plan) == (mode == "owned" ? SyncResult.RestartRequired : SyncResult.UpToDate), "retirement returned wrong result");
+            var remaining = mode == "owned" ? null : local;
+            Check(ReadIfPresent(path) == remaining && !ConvoyState.Load().Mods.Single().Files.Any(f => f.Path == path)
+                && RecoveryCopies().Length == 0, "retirement violated ownership rules or retained obsolete evidence");
+            _server.ExpectObjects();
+            var settled = Plan();
+            Check(settled.Installs.Count == 0 && settled.Updates.Count == 0 && settled.Removals.Count == 0,
+                "retirement did not settle the inventory");
+            Write(First, "damaged sibling");
+            var report = Verify();
+            Check(Issues(report).Count == 1 && IssueValue<string>(Issues(report).Single(), "Path") == First
+                && IssueValue<bool>(Issues(report).Single(), "CanRepair"), "obsolete excluded record still blocked exact sibling repair");
+            Check(Repair(report, First) == SyncResult.RestartRequired && ReadIfPresent(First) == "abc"
+                && ReadIfPresent(path) == remaining, "verified sibling repair changed retired original");
+            _server.ClearRequests();
+            Check(_engine.ExecuteRedownload(_engine.FetchCatalogPublic(), true) == SyncResult.UpToDate
+                && ReadIfPresent(path) == remaining, "reconciled inventory still blocked bundle redownload");
+            _server.ExpectObjects(Sha("eligible bundle"));
         }
 
         public void UppercaseConfiguration(string mode)
