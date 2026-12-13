@@ -152,9 +152,9 @@ namespace Convoy
             if (ConfiguredOrigin() != origin) throw new InvalidOperationException("SPT origin changed; replan before applying");
         }
 
-        private static string Identity(CatalogMod mod)
+        private static string Identity(CatalogMod mod, ISet<string> excluded)
         {
-            var canonical = string.Join("\n", mod.Assets.OrderBy(a => a.Path, StringComparer.Ordinal)
+            var canonical = string.Join("\n", mod.Assets.Where(a => !excluded.Contains(a.Path)).OrderBy(a => a.Path, StringComparer.Ordinal)
                 .Select(a => a.Xxh3_128 + " " + a.Length.ToString(System.Globalization.CultureInfo.InvariantCulture) + " " + a.Path));
             using var bytes = new MemoryStream(Encoding.UTF8.GetBytes(canonical), false);
             return Hash128.Compute(bytes, default);
@@ -168,11 +168,11 @@ namespace Convoy
             return new ReplacementConsent(OriginName(catalog.Origin), catalog.Generation, mod.Id, asset.Path, actual!.Xxh3_128, asset.Xxh3_128);
         }
 
-        private static bool ExactInventory(ModState installed, CatalogMod published, bool ignoreConfiguration = false)
+        private static bool ExactInventory(ModState installed, CatalogMod published, ISet<string> excluded, bool ignoreConfiguration = false)
         {
-            if (installed.Version != published.Version || installed.Manifest != Identity(published)) return false;
-            var records = installed.Files.Where(f => !ignoreConfiguration || !SyncFiles.Configuration(f.Path)).ToArray();
-            var assets = published.Assets.Where(a => !ignoreConfiguration || !SyncFiles.Configuration(a.Path)).ToArray();
+            if (installed.Version != published.Version || installed.Manifest != Identity(published, excluded)) return false;
+            var records = installed.Files.Where(f => !excluded.Contains(f.Path) && (!ignoreConfiguration || !SyncFiles.Configuration(f.Path))).ToArray();
+            var assets = published.Assets.Where(a => !excluded.Contains(a.Path) && (!ignoreConfiguration || !SyncFiles.Configuration(a.Path))).ToArray();
             var files = records.ToLookup(f => f.Path, StringComparer.Ordinal);
             return records.Length == assets.Length && assets.All(asset =>
             {
@@ -200,6 +200,7 @@ namespace Convoy
             files.Progress = progress;
             files.Cancel = cancel;
             var replacements = new List<ReplacementConsent>();
+            var excluded = new HashSet<string>(catalog.Exclusions, StringComparer.OrdinalIgnoreCase);
             var current = state.Mods.ToDictionary(m => m.Id);
             var inventory = new Dictionary<long, (CatalogGroup Group, CatalogMod Mod)>();
             foreach (var group in catalog.Groups)
@@ -216,15 +217,15 @@ namespace Convoy
                     if (skipped) continue;
                     var row = new PlannedMod { Id = mod.Id, Name = mod.Name, Version = mod.Version,
                         GroupName = group.Name, GroupSlug = group.Slug, IsRequired = required, OldVersion = existing?.Version };
-                    var nextIdentity = existing == null ? null : Identity(mod);
+                    var nextIdentity = existing == null ? null : Identity(mod, excluded);
                     if (existing == null) plan.Installs.Add(row);
                     else if (existing.Version != mod.Version || existing.Manifest != nextIdentity
-                        || mod.Assets.Any(a => !File.Exists(files.Resolve(a.Path))))
+                        || mod.Assets.Any(a => !excluded.Contains(a.Path) && !File.Exists(files.Resolve(a.Path))))
                     {
                         plan.Updates.Add(row);
                     }
                     else continue;
-                    foreach (var asset in mod.Assets.Where(a => !SyncFiles.Configuration(a.Path)))
+                    foreach (var asset in mod.Assets.Where(a => !excluded.Contains(a.Path) && !SyncFiles.Configuration(a.Path)))
                     {
                         var replacement = Candidate(catalog, mod, asset, files.Observe(asset.Path), files);
                         if (replacement != null) replacements.Add(replacement);
@@ -266,7 +267,8 @@ namespace Convoy
         {
             var state = snapshot.Parse();
             CheckStateOrigin(state, spool.Origin);
-            var legacy = LegacyRecords(state);
+            var excluded = new HashSet<string>(catalog.Exclusions, StringComparer.OrdinalIgnoreCase);
+            var legacy = LegacyRecords(state).Where(f => !excluded.Contains(f.Path)).ToArray();
             if (legacy.Length == 0) return snapshot;
             var files = Guard(catalog, state, spool.Origin, cancel, progress);
             files.Progress = progress;
@@ -347,9 +349,9 @@ namespace Convoy
             var files = new SyncFiles(_gameRoot, Array.Empty<ModState>(), cancel) { Progress = progress };
             RequireStateAndOrigin(files, captured.Snapshot, captured.Origin);
             var published = captured.Catalog.Groups.SelectMany(g => g.Mods).ToDictionary(m => m.Id);
-            var changed = new HashSet<long>(state.Mods.Where(m => !published.TryGetValue(m.Id, out var mod)
-                || !ExactInventory(m, mod, ignoreConfiguration: true)).Select(m => m.Id));
             var excluded = new HashSet<string>(captured.Catalog.Exclusions, StringComparer.OrdinalIgnoreCase);
+            var changed = new HashSet<long>(state.Mods.Where(m => !published.TryGetValue(m.Id, out var mod)
+                || !ExactInventory(m, mod, excluded, ignoreConfiguration: true)).Select(m => m.Id));
             var assets = Assets(published.Values.SelectMany(m => m.Assets));
             var records = state.Mods.SelectMany(m => m.Files.Select(f => (Mod: m, File: f))).ToArray();
             using (files.IndexPaths())
@@ -447,11 +449,12 @@ namespace Convoy
                 if (!bundlesOnly)
                     return ExecuteSyncLocked(spool, new SyncPlan.ExecutionInput(catalog, origin, snapshot, spool.Epoch()), Array.Empty<long>(),
                         mods.Keys.ToList(), state.SkippedMods, Array.Empty<ReplacementConsent>(), progress, cancel, repair: true);
-                if (state.Mods.Any(m => !mods.TryGetValue(m.Id, out var published) || !ExactInventory(m, published)))
+                var excluded = new HashSet<string>(catalog.Exclusions, StringComparer.OrdinalIgnoreCase);
+                if (state.Mods.Any(m => !mods.TryGetValue(m.Id, out var published) || !ExactInventory(m, published, excluded)))
                     throw new InvalidOperationException("Bundle repair requires an exact installed Convoy revision for every mod; run normal sync first");
                 transaction.Progress = progress;
                 transaction.Cancel = cancel;
-                var incoming = Assets(mods.Values.SelectMany(m => m.Bundles));
+                var incoming = Assets(mods.Values.SelectMany(m => m.Bundles).Where(a => !excluded.Contains(a.Path)));
                 transaction.PreflightWithConsent(incoming, Array.Empty<ModFileState>(), Array.Empty<ModFileState>(), null, true);
                 var result = Apply(spool, origin, catalog, transaction, incoming, snapshot, () => { }, progress, cancel, force: true);
                 SendReport(result == SyncResult.UpToDate ? "up_to_date" : "updated", state.Mods, null);
@@ -513,10 +516,11 @@ namespace Convoy
                 throw new InvalidOperationException("Invalid confirmed mod selection");
             var accepted = published.Values.Where(m => confirmed.Contains(m.Id)).ToList();
             var retained = state.Mods.Where(m => !confirmed.Contains(m.Id) && !removed.Contains(m.Id)).ToList();
-            var incoming = Assets(accepted.SelectMany(m => m.Assets));
             var excluded = new HashSet<string>(catalog.Exclusions, StringComparer.OrdinalIgnoreCase);
-            var identities = accepted.ToDictionary(m => m.Id, Identity);
-            var contributors = accepted.SelectMany(m => m.Assets.Select(a => (a.Path, Mod: m))).ToLookup(x => x.Path, x => x.Mod, StringComparer.Ordinal);
+            var incoming = Assets(accepted.SelectMany(m => m.Assets).Where(a => !excluded.Contains(a.Path)));
+            var identities = accepted.ToDictionary(m => m.Id, m => Identity(m, excluded));
+            var contributors = accepted.SelectMany(m => m.Assets.Where(a => !excluded.Contains(a.Path)).Select(a => (a.Path, Mod: m)))
+                .ToLookup(x => x.Path, x => x.Mod, StringComparer.Ordinal);
             var used = new HashSet<ReplacementConsent>();
             bool Approved(DeliveryAsset asset, DeliveryAsset actual) => !repair && contributors[asset.Path].All(mod =>
             {
@@ -531,7 +535,7 @@ namespace Convoy
             var updatedMods = accepted.ToDictionary(m => m.Id, m =>
             {
                 installed.TryGetValue(m.Id, out var prior);
-                var records = m.Assets.Select(asset =>
+                var records = m.Assets.Where(asset => !excluded.Contains(asset.Path)).Select(asset =>
                 {
                     var record = transaction.Record(asset);
                     if (prior != null)
@@ -545,7 +549,7 @@ namespace Convoy
                 if (prior != null)
                 {
                     var paths = new HashSet<string>(records.Select(f => f.Path), StringComparer.Ordinal);
-                    records.AddRange(prior.Files.Where(f => SyncFiles.Configuration(f.Path) && !paths.Contains(f.Path)));
+                    records.AddRange(prior.Files.Where(f => (SyncFiles.Configuration(f.Path) || excluded.Contains(f.Path)) && !paths.Contains(f.Path)));
                 }
                 return new ModState { Id = m.Id, Version = m.Version, Manifest = identities[m.Id], Files = records };
             });

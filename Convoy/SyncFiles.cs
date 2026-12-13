@@ -67,7 +67,7 @@ namespace Convoy
         };
 
         internal static bool Owns(ModFileState file) => file.Owned ?? file.Path.StartsWith("BepInEx/", StringComparison.Ordinal);
-        internal static bool Configuration(string path) => path.StartsWith("BepInEx/config/", StringComparison.Ordinal);
+        internal static bool Configuration(string path) => path.StartsWith("BepInEx/config/", StringComparison.OrdinalIgnoreCase);
 
         internal SyncFiles(string root, IEnumerable<ModState> current) : this(root, current, default) { }
 

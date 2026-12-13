@@ -144,7 +144,7 @@ internal static class Program
             ("v3 automatic legacy baseline retains unowned evidence", g => g.AutomaticLegacy(false)),
             ("v3 automatic legacy baseline accepts differing current bytes", g => g.AutomaticLegacy(true, "different")),
             ("v3 automatic legacy baseline accepts missing files", g => g.AutomaticLegacy(true, "missing")),
-            ("v3 automatic legacy baseline accepts excluded files", g => g.AutomaticLegacy(true, "excluded")),
+            ("v3 automatic legacy baseline preserves excluded evidence", g => g.AutomaticLegacy(true, "excluded")),
             ("v3 automatic legacy baseline accepts removed mods", g => g.AutomaticLegacy(true, "removed")),
             ("v3 automatic legacy baseline accepts disabled mods", g => g.AutomaticLegacy(true, "disabled")),
             ("v3 automatic legacy baseline accepts skipped mods", g => g.AutomaticLegacy(true, "skipped")),
@@ -235,6 +235,10 @@ internal static class Program
             tests.Add(("task5 recovery " + mode, g => g.Recover(mode)));
         foreach (var mode in new[] { "first-txt", "unowned-txt", "modified-owned", "managed", "bundle", "legacy", "missing-record", "another-mod", "shared-selected", "shared-missing", "duplicate", "state", "epoch", "optional-declined", "origin", "generation", "mod", "path", "prior", "next", "edited", "missing", "now-next" })
             tests.Add(("normal sync overwrite " + mode, g => g.OverwriteConflict(mode)));
+        foreach (var mode in new[] { "owned", "unowned", "untracked", "missing", "legacy", "bundle" })
+            tests.Add(("excluded inventory overlap " + mode, g => g.ExcludedOverlap(mode)));
+        foreach (var mode in new[] { "owned", "unowned", "untracked" })
+            tests.Add(("uppercase configuration protected " + mode, g => g.UppercaseConfiguration(mode)));
         foreach (var mode in new[] { "config", "shared-retained", "forged-removal", "full-repair", "bundle-repair" })
             tests.Add(("task5 forbidden recovery " + mode, g => g.ForbiddenRecovery(mode)));
         foreach (var mode in new[] { "client", "bundle", "config", "missing-mod", "missing-record", "legacy" })
@@ -651,9 +655,11 @@ internal static class Program
                     new ModFileState { Path = First, Owned = owned, Hash = "0123456789abcdef", Sha256 = new string('a', 64), Length = 3 } } });
             _state.Save();
             var progress = new SyncProgress();
+            var before = ReadState();
             var plan = _engine.PlanSync(progress)!;
             var saved = ConvoyState.Load();
-            Check(saved.Mods.SelectMany(m => m.Files).All(f => f.Owned == owned && f.Sha256 == null
+            if (mode == "excluded") Check(ReadState() == before, "excluded legacy evidence was rebaselined");
+            else Check(saved.Mods.SelectMany(m => m.Files).All(f => f.Owned == owned && f.Sha256 == null
                 && f.Hash == (mode == "missing" ? "" : Hash(bytes))
                 && f.Length == (mode == "missing" ? (long?)null : Encoding.UTF8.GetByteCount(bytes))
                 && f.Legacy?.Hash == "0123456789abcdef" && f.Legacy.Sha256 == new string('a', 64)
@@ -2063,6 +2069,109 @@ internal static class Program
             _server.ExpectObjects(Sha("later bytes"));
             _server.Publish();
             Check(Run() == applied && ReadIfPresent(path) == null && RecoveryCopies().Length == 1, "owned removal failed or deleted backup");
+            _server.ExpectObjects();
+        }
+
+        public void ExcludedOverlap(string mode)
+        {
+            Fresh();
+            var path = mode == "bundle" ? Bundle : "BepInEx/plugins/fixture/excluded.txt";
+            var initial = Required();
+            if (mode != "untracked") initial.Add(path, "original excluded bytes");
+            if (mode == "unowned") Write(path, "original excluded bytes");
+            _server.Publish(initial);
+            Check(Run() == SyncResult.RestartRequired, "excluded fixture setup failed");
+            if (mode == "missing") File.Delete(Path.Combine(_root, path));
+            else Write(path, "local excluded bytes");
+            if (mode == "legacy")
+            {
+                var saved = ConvoyState.Load();
+                var record = saved.Mods.Single().Files.Single(f => f.Path == path);
+                record.Sha256 = new string('a', 64);
+                record.Length = null;
+                saved.Save();
+            }
+            var protectedBefore = ConvoyState.Load().Mods.Single().Files.SingleOrDefault(f => f.Path == path);
+            var evidence = JsonConvert.SerializeObject(protectedBefore);
+            var local = ReadIfPresent(path);
+            var revision = new ManifestMod { Id = Id, Version = "overlap" }.Add(First, "updated eligible").Add(path, "forbidden remote");
+            _server.Publish(revision);
+            _server.Edit((doc, _) => doc["exclusions"] = new JArray(path.ToUpperInvariant()), null);
+            var before = ReadState();
+            var plan = Plan();
+            Check(plan.Replacements.All(c => c.Path != path), "excluded overwrite offered for review");
+            Check(ReadState() == before, "planning rewrote excluded evidence");
+            var forged = new ReplacementConsent(plan.ServerUrl, plan.Catalog.Generation, Id, path,
+                Sha(local ?? "original excluded bytes"), Sha("forbidden remote"));
+            Check(_engine.ExecuteSync(plan, new List<long> { Id }, new HashSet<long>(), new[] { forged }) == SyncResult.Failed
+                && ReadState() == before && ReadIfPresent(path) == local && ReadIfPresent(First) == "abc"
+                && RecoveryCopies().Length == 0, "forged excluded consent mutated file/state");
+            _server.ExpectObjects();
+            Check(Run(plan) == SyncResult.RestartRequired && ReadIfPresent(path) == local && ReadIfPresent(First) == "updated eligible",
+                "exclusion did not win while eligible sibling updated");
+            Check(JsonConvert.SerializeObject(ConvoyState.Load().Mods.Single().Files.SingleOrDefault(f => f.Path == path)) == evidence,
+                "excluded state evidence changed or incoming bytes were claimed");
+            Check(RecoveryCopies().Length == 0, "excluded file backed up for replacement");
+            _server.ExpectObjects(Sha("updated eligible"));
+            var settled = Plan();
+            Check(settled.Installs.Count == 0 && settled.Updates.Count == 0 && settled.Removals.Count == 0
+                && Run(settled) == SyncResult.UpToDate, "excluded inventory created perpetual sync updates");
+            Write(First, "damaged eligible");
+            var report = Verify();
+            Check(Issues(report).Count == 1 && IssueValue<string>(Issues(report).Single(), "Path") == First
+                && IssueValue<bool>(Issues(report).Single(), "CanRepair"), "excluded inventory blocked eligible verified repair");
+            Check(Repair(report, path) == SyncResult.Failed && ReadIfPresent(path) == local, "verified repair accepted excluded path");
+            Check(Repair(report, First) == SyncResult.RestartRequired && ReadIfPresent(path) == local, "eligible verified repair failed");
+            _server.ClearRequests();
+            Check(_engine.ExecuteRedownload(_engine.FetchCatalogPublic(), false) == SyncResult.UpToDate && ReadIfPresent(path) == local,
+                "full repair changed or rejected excluded inventory");
+            _server.ExpectObjects(Sha("updated eligible"));
+            _server.ClearRequests();
+            Check(_engine.ExecuteRedownload(_engine.FetchCatalogPublic(), true) == SyncResult.UpToDate && ReadIfPresent(path) == local,
+                "bundle repair changed or rejected excluded inventory");
+            _server.ExpectObjects();
+            Check(JsonConvert.SerializeObject(ConvoyState.Load().Mods.Single().Files.SingleOrDefault(f => f.Path == path)) == evidence,
+                "repair rewrote excluded evidence");
+            if (mode == "untracked")
+            {
+                _server.Publish(revision);
+                var reenabled = Plan();
+                Check(reenabled.Updates.Count == 1 && reenabled.Replacements.Single().Path == path,
+                    "removing exclusion did not reconsider newly eligible inventory");
+            }
+        }
+
+        public void UppercaseConfiguration(string mode)
+        {
+            // Isolate the transaction root so the normal lowercase private state tree cannot mask this case with an alias error.
+            var root = Path.Combine(_root, "uppercase-root");
+            const string path = "BepInEx/CONFIG/fixture.cfg";
+            var target = Path.Combine(root, path);
+            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+            File.WriteAllText(target, "local configuration");
+            _server.Publish(new ManifestMod { Id = Id }.Add(path, "published defaults"));
+            var catalog = _engine.FetchCatalogPublic();
+            var mod = catalog.Groups.Single().Mods.Single();
+            var asset = mod.Files.Single();
+            var records = mode == "untracked" ? Array.Empty<ModState>() : new[] { new ModState { Id = Id,
+                Files = { new ModFileState { Path = path, Hash = Sha("old defaults"), Length = 12, Owned = mode == "owned" } } } };
+            var type = typeof(SyncEngine).Assembly.GetType("Convoy.SyncFiles", true)!;
+            const BindingFlags flags = BindingFlags.NonPublic | BindingFlags.Instance;
+            var files = Activator.CreateInstance(type, flags, null, new object[] { root, records }, null)!;
+            object? Call(string method, params object[] args) => type.GetMethod(method, flags)!.Invoke(files, args);
+            var actual = Call("Observe", path);
+            var candidate = typeof(SyncEngine).GetMethod("Candidate", BindingFlags.NonPublic | BindingFlags.Static)!
+                .Invoke(null, new[] { catalog, (object)mod, asset, actual!, files });
+            Check(candidate == null, "uppercase configuration offered overwrite consent");
+            var approvals = 0;
+            var before = ReadState();
+            Call("PreflightWithConsent", new Dictionary<string, DeliveryAsset> { [path] = asset }, Array.Empty<ModFileState>(),
+                Array.Empty<ModFileState>(), (Func<DeliveryAsset, DeliveryAsset, bool>)((_, __) => { approvals++; return true; }), false);
+            Check(approvals == 0 && ((ModFileState)Call("Record", asset)!).Owned == false,
+                "uppercase configuration consumed consent or adopted ownership");
+            Call("Apply", (Action<string, Stream>)((_, __) => throw new InvalidOperationException("protected file requested bytes")), (Action)(() => { }));
+            Check(File.ReadAllText(target) == "local configuration" && ReadState() == before && RecoveryCopies().Length == 0,
+                "uppercase configuration or state changed");
             _server.ExpectObjects();
         }
 
