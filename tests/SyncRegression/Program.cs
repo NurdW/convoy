@@ -143,6 +143,12 @@ internal static class Program
             ("excluded migration no contributor unowned", g => g.ExcludedMigration("unowned", false)),
             ("excluded migration no contributor modified", g => g.ExcludedMigration("modified", false)),
             ("excluded orphan with surviving old record", g => g.ExcludedOrphanSurvivor()),
+            ("excluded last advertiser drops owned", g => g.ExcludedLastAdvertiserDrops("owned")),
+            ("excluded last advertiser drops unowned", g => g.ExcludedLastAdvertiserDrops("unowned")),
+            ("excluded last advertiser drops modified", g => g.ExcludedLastAdvertiserDrops("modified")),
+            ("excluded orphan does not scan unchanged sibling", g => g.ExcludedLastAdvertiserDrops("owned", true)),
+            ("excluded last advertiser drops during update", g => g.ExcludedLastAdvertiserDrops("owned", false, true)),
+            ("excluded surviving shared advertiser keeps evidence", g => g.ExcludedSharedAdvertiser()),
             ("excluded migration deterministic lineage", g => g.ExcludedLineage("order")),
             ("excluded migration survivor lineage", g => g.ExcludedLineage("survivor")),
             ("excluded migration proof priority", g => g.ExcludedLineage("proof")),
@@ -2366,6 +2372,62 @@ internal static class Program
             Check(Run() != SyncResult.Failed, "exclusion end failed");
             Check(ReadIfPresent(path) == (contributor && mode == "owned" ? null : local),
                 "exclusion end violated retirement policy");
+        }
+
+        public void ExcludedLastAdvertiserDrops(string mode, bool modifiedSibling = false, bool update = false)
+        {
+            Fresh();
+            const string path = "BepInEx/plugins/fixture/last-advertiser.txt";
+            if (mode == "unowned") Write(path, "original");
+            _server.Publish(Required().Add(path, "original"));
+            Check(Run() == SyncResult.RestartRequired, "initial install failed");
+            if (mode == "modified") Write(path, "local edit");
+            var local = ReadIfPresent(path);
+            var b = new ManifestMod { Id = Id + 1, Version = "same" }.Add(First, "sibling").Add(path, "excluded incoming");
+            _server.Publish(b);
+            _server.Edit((doc, _) => doc["exclusions"] = new JArray(path), null);
+            Check(Run() == SyncResult.RestartRequired && ReadIfPresent(path) == local, "excluded migration failed");
+            Check(ConvoyState.Load().Mods.Single().Files.Any(f => f.Path == path), "advertised evidence was not retained");
+            _server.Publish(new ManifestMod { Id = Id + 1, Version = update ? "new" : "same" }.Add(First, "sibling"));
+            _server.Edit((doc, _) => doc["exclusions"] = new JArray(path), null);
+            if (modifiedSibling) Write(First, "edited sibling");
+            _server.ClearRequests();
+            var plan = Plan();
+            Check(plan.Replacements.Count == 0, "metadata reconciliation offered an unchanged sibling overwrite");
+            if (plan.Installs.Count + plan.Updates.Count + plan.Removals.Count != 0)
+                Check(Run(plan) != SyncResult.Failed, "metadata reconciliation failed");
+            Check(ReadIfPresent(path) == local && ReadIfPresent(First) == (modifiedSibling ? "edited sibling" : "sibling"), "reconciliation changed live bytes");
+            Check(!ConvoyState.Load().Mods.Single().Files.Any(f => f.Path == path), "unadvertised excluded path remained tracked");
+            _server.ExpectObjects();
+            var settled = Plan();
+            Check(settled.Installs.Count + settled.Updates.Count + settled.Removals.Count == 0, "orphan reconciliation did not settle");
+            _server.Publish(new ManifestMod { Id = Id + 1, Version = update ? "new" : "same" }.Add(First, "sibling"));
+            var afterExclusion = Plan();
+            if (afterExclusion.Installs.Count + afterExclusion.Updates.Count + afterExclusion.Removals.Count != 0)
+                Check(Run(afterExclusion) != SyncResult.Failed, "exclusion end failed");
+            Check(ReadIfPresent(path) == local && !ConvoyState.Load().Mods.Single().Files.Any(f => f.Path == path),
+                "exclusion end deleted or retracked orphan");
+            _server.ExpectObjects();
+        }
+
+        public void ExcludedSharedAdvertiser()
+        {
+            Fresh();
+            const string path = "BepInEx/plugins/fixture/shared-excluded.txt";
+            _server.Publish(Required().Add(path, "original"));
+            Check(Run() == SyncResult.RestartRequired, "shared setup failed");
+            var b = new ManifestMod { Id = Id + 1, Version = "same" }.Add(First, "sibling").Add(path, "excluded");
+            var c = new ManifestMod { Id = Id + 2, Version = "same" }.Add(path, "excluded");
+            _server.Publish(b, c);
+            _server.Edit((doc, _) => doc["exclusions"] = new JArray(path), null);
+            Check(Run() == SyncResult.RestartRequired, "shared migration failed");
+            _server.Publish(new ManifestMod { Id = Id + 1, Version = "same" }.Add(First, "sibling"), c);
+            _server.Edit((doc, _) => doc["exclusions"] = new JArray(path), null);
+            var plan = Plan();
+            if (plan.Installs.Count + plan.Updates.Count + plan.Removals.Count != 0)
+                Check(Run(plan) != SyncResult.Failed, "shared reconciliation failed");
+            Check(ReadIfPresent(path) == "original" && ConvoyState.Load().Mods.Any(m => m.Files.Any(f => f.Path == path)),
+                "remaining advertiser lost its excluded evidence or bytes");
         }
 
         public void ExcludedOrphanSurvivor()

@@ -263,9 +263,11 @@ namespace Convoy
             if (plan.Installs.Count + plan.Updates.Count + plan.Removals.Count == 0)
             {
                 var skipsChanged = state.SkippedMods.RemoveWhere(id => !inventory.ContainsKey(id)) != 0;
+                var orphansChanged = PruneExcludedOrphans(state.Mods,
+                    inventory.ToDictionary(item => item.Key, item => item.Value.Mod), excluded);
                 RequireCurrent(origin, catalog, progress, cancel);
                 RequireStateAndOrigin(files, snapshot, origin);
-                if (groupsChanged || skipsChanged)
+                if (groupsChanged || skipsChanged || orphansChanged)
                 {
                     spool.RequireFree(StateBytes(state));
                     progress?.BeginApply();
@@ -583,7 +585,7 @@ namespace Convoy
             var next = repair ? state.Mods.Select(m => updatedMods.TryGetValue(m.Id, out var update) ? update : m).ToList()
                 : retained.Select(m => new ModState { Id = m.Id, Version = m.Version, Manifest = m.Manifest, Files = m.Files.ToList() })
                     .Concat(updatedMods.Values).ToList();
-            if (!repair) TransferExcludedEvidence(state.Mods, next, published, excluded, removed);
+            if (!repair) TransferExcludedEvidence(state.Mods, next, published, excluded);
             var skipped = new HashSet<long>(skippedModIds);
             if (!repair)
             {
@@ -604,14 +606,21 @@ namespace Convoy
             return result;
         }
 
-        private static void TransferExcludedEvidence(IEnumerable<ModState> previous, IReadOnlyCollection<ModState> next,
-            IReadOnlyDictionary<long, CatalogMod> published, ISet<string> excluded, ISet<long> removed)
+        private static bool PruneExcludedOrphans(IReadOnlyCollection<ModState> mods,
+            IReadOnlyDictionary<long, CatalogMod> published, ISet<string> excluded)
         {
-            var advertised = new HashSet<string>(next.Where(m => published.ContainsKey(m.Id))
+            var advertised = new HashSet<string>(mods.Where(m => published.ContainsKey(m.Id))
                 .SelectMany(m => published[m.Id].Assets).Select(a => a.Path), StringComparer.Ordinal);
-            var orphaned = new HashSet<string>(previous.Where(m => removed.Contains(m.Id)).SelectMany(m => m.Files)
-                .Where(f => excluded.Contains(f.Path) && !advertised.Contains(f.Path)).Select(f => f.Path), StringComparer.Ordinal);
-            foreach (var mod in next) mod.Files.RemoveAll(f => orphaned.Contains(f.Path));
+            var removed = 0;
+            foreach (var mod in mods)
+                removed += mod.Files.RemoveAll(f => excluded.Contains(f.Path) && !advertised.Contains(f.Path));
+            return removed != 0;
+        }
+
+        private static void TransferExcludedEvidence(IEnumerable<ModState> previous, IReadOnlyCollection<ModState> next,
+            IReadOnlyDictionary<long, CatalogMod> published, ISet<string> excluded)
+        {
+            PruneExcludedOrphans(next, published, excluded);
             var evidence = previous.SelectMany(mod => mod.Files.Where(f => excluded.Contains(f.Path))
                 .Select(file => (mod.Id, File: file)))
                 .GroupBy(item => item.File.Path, StringComparer.Ordinal)
