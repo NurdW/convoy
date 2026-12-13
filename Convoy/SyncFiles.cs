@@ -20,6 +20,7 @@ namespace Convoy
         private readonly HashSet<string> _verified = new HashSet<string>(StringComparer.Ordinal);
         private readonly List<string> _writes = new List<string>();
         private readonly Dictionary<string, string> _recovery = new Dictionary<string, string>(StringComparer.Ordinal);
+        private readonly HashSet<string> _approvedReplacements = new HashSet<string>(StringComparer.Ordinal);
         private readonly List<string> _verifiedRecovery = new List<string>();
         private const string RecoveryDirectory = "BepInEx/config/Convoy/recovery";
         private static readonly int LocalReadWorkers = Math.Max(1, Environment.ProcessorCount - 2);
@@ -224,6 +225,7 @@ namespace Convoy
                         throw new InvalidOperationException("Local file ownership conflict: " + pair.Key);
                     if (decision == ReplacementDecision.BackupAndOverwrite)
                         _recovery.Add(pair.Key, RecoveryDirectory + "/" + Guid.NewGuid().ToString("N") + Path.GetExtension(pair.Key));
+                    _approvedReplacements.Add(pair.Key);
                     replaced = true;
                 }
                 if (repair && !exists && old != null && !owned && !Configuration(pair.Key))
@@ -386,6 +388,8 @@ namespace Convoy
                         throw new IOException("Recovery copy changed: " + Resolve(entry.Value));
                     identities.Add(entry.Value, before);
                 }
+                foreach (var path in _approvedReplacements)
+                    VerifyOriginal(path);
                 requirePublication();
                 requireStateAndOrigin();
                 foreach (var entry in identities)

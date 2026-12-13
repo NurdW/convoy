@@ -222,6 +222,7 @@ internal static class Program
             ("reparse escape rejected", g => g.RejectLink()),
             ("same-version manifest update is planned", g => g.SameVersionUpdate()),
             ("task5 approved replacement becomes owned", g => g.Recover("approved")),
+            ("task2 mixed-path backup-off original recheck", g => g.MixedPathBackupOffMutation()),
             ("task5 replacement decline preserves install", g => g.Recover("declined")),
             ("task5 edited preimage rejects consent", g => g.Recover("edited")),
             ("task5 mixed bundle revision refused", g => g.MixedBundle()),
@@ -1893,6 +1894,57 @@ internal static class Program
         private string RecoveryDir => Path.Combine(Path.GetDirectoryName(StateFile)!, "recovery");
         private string[] RecoveryCopies() => Directory.Exists(RecoveryDir) ? Directory.GetFiles(RecoveryDir, "*", SearchOption.TopDirectoryOnly) : Array.Empty<string>();
         private const string NewDirectoryAsset = "BepInEx/plugins/new-directory/nested/new.dll";
+
+        public void MixedPathBackupOffMutation()
+        {
+            Fresh();
+            const string retainedPath = "BepInEx/plugins/fixture/retained.dll";
+            const string noBackupPath = "BepInEx/plugins/fixture/no-backup.txt";
+            const string originalRetained = "retained original";
+            const string originalNoBackup = "no-backup old!";
+            const string incoming = "replacement data";
+            Write(retainedPath, originalRetained);
+            Write(noBackupPath, originalNoBackup);
+            _server.Publish(new ManifestMod { Id = Id }.Add(retainedPath, originalRetained).Add(noBackupPath, originalNoBackup));
+            Check(Run() == SyncResult.UpToDate, "mixed-path setup was not reused");
+            var target = Path.Combine(_root, noBackupPath);
+            File.SetLastWriteTimeUtc(target, new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+            var modified = File.GetLastWriteTimeUtc(target);
+            var created = File.GetCreationTimeUtc(target);
+            _server.Publish(new ManifestMod { Id = Id, Version = "replacement" }
+                .Add(retainedPath, incoming).Add(noBackupPath, incoming));
+            var plan = Plan();
+            Check(plan.Replacements.Count == 2, "mixed-path conflicts were not both offered");
+            var retainedGrant = plan.Replacements.Single(c => c.Path == retainedPath);
+            var noBackupGrant = plan.Replacements.Single(c => c.Path == noBackupPath);
+            var grants = new[] {
+                new ReplacementConsent(retainedGrant.Origin, retainedGrant.Generation, retainedGrant.ModId,
+                    retainedGrant.Path, retainedGrant.PriorXxh3_128, retainedGrant.NextXxh3_128, true),
+                new ReplacementConsent(noBackupGrant.Origin, noBackupGrant.Generation, noBackupGrant.ModId,
+                    noBackupGrant.Path, noBackupGrant.PriorXxh3_128, noBackupGrant.NextXxh3_128, false)
+            };
+            var changed = false;
+            var progress = new SyncProgress();
+            SetObserver(progress, "LocalHashChunk", (Action<string>)(path =>
+            {
+                if (changed || !path.StartsWith("BepInEx/config/Convoy/recovery/", StringComparison.Ordinal)) return;
+                changed = true;
+                File.WriteAllText(target, "same length!!!");
+                File.SetLastWriteTimeUtc(target, modified);
+                File.SetCreationTimeUtc(target, created);
+            }));
+            var before = ReadState();
+            var result = _engine.ExecuteSync(plan, new List<long> { Id }, new HashSet<long>(), grants, progress);
+            Check(changed && result == SyncResult.Failed && progress.Error!.Contains(noBackupPath),
+                "mixed-path backup-off mutation was not rejected by the content recheck");
+            Check(ReadState() == before && ReadIfPresent(retainedPath) == originalRetained
+                && ReadIfPresent(noBackupPath) == "same length!!!", "mixed-path mutation reached live/state commit");
+            Check(RecoveryCopies().Length == 1 && File.ReadAllText(RecoveryCopies()[0]) == originalRetained,
+                "requested retained backup was not preserved after rejection");
+            Check(File.ReadAllText(target) == "same length!!!" && File.GetLastWriteTimeUtc(target) == modified
+                && File.GetCreationTimeUtc(target) == created, "mutation fixture did not restore timestamps");
+            _server.ExpectObjects(Sha(incoming));
+        }
 
         public void Recover(string mode)
         {
