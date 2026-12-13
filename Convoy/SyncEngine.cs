@@ -32,8 +32,12 @@ namespace Convoy
         public string Path { get; }
         public string PriorXxh3_128 { get; }
         public string NextXxh3_128 { get; }
+        public bool KeepBackup { get; }
 
         public ReplacementConsent(string origin, string generation, long modId, string path, string priorXxh3_128, string nextXxh3_128)
+            : this(origin, generation, modId, path, priorXxh3_128, nextXxh3_128, true) { }
+
+        public ReplacementConsent(string origin, string generation, long modId, string path, string priorXxh3_128, string nextXxh3_128, bool keepBackup)
         {
             Origin = FileDelivery.Origin(origin).GetLeftPart(UriPartial.Authority);
             Generation = generation;
@@ -41,6 +45,7 @@ namespace Convoy
             Path = path;
             PriorXxh3_128 = priorXxh3_128;
             NextXxh3_128 = nextXxh3_128;
+            KeepBackup = keepBackup;
         }
 
         internal bool Matches(ReplacementConsent other) => Origin == other.Origin && Generation == other.Generation
@@ -524,13 +529,19 @@ namespace Convoy
             var contributors = accepted.SelectMany(m => m.Assets.Where(a => !excluded.Contains(a.Path)).Select(a => (a.Path, Mod: m)))
                 .ToLookup(x => x.Path, x => x.Mod, StringComparer.Ordinal);
             var used = new HashSet<ReplacementConsent>();
-            bool Approved(DeliveryAsset asset, DeliveryAsset actual) => !repair && contributors[asset.Path].All(mod =>
+            ReplacementDecision Approved(DeliveryAsset asset, DeliveryAsset actual)
             {
-                var expected = Candidate(catalog, mod, asset, actual, transaction);
-                if (expected == null) return false;
-                var grant = consents.FirstOrDefault(item => item.Matches(expected));
-                return grant != null && used.Add(grant);
-            });
+                if (repair) return ReplacementDecision.Deny;
+                var backup = false;
+                foreach (var mod in contributors[asset.Path])
+                {
+                    var expected = Candidate(catalog, mod, asset, actual, transaction);
+                    var grant = expected == null ? null : consents.FirstOrDefault(item => item.Matches(expected));
+                    if (grant == null || !used.Add(grant)) return ReplacementDecision.Deny;
+                    backup |= grant.KeepBackup;
+                }
+                return backup ? ReplacementDecision.BackupAndOverwrite : ReplacementDecision.Overwrite;
+            }
             transaction.PreflightWithConsent(incoming, retained.SelectMany(m => m.Files), state.Mods
                 .Where(m => confirmed.Contains(m.Id) || removed.Contains(m.Id)).SelectMany(m => m.Files).Where(f => !excluded.Contains(f.Path)), Approved, repair);
             if (used.Count != consents.Count) throw new IOException("Replacement consent no longer matches the accepted update and installed original; replan");

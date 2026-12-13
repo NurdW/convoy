@@ -9,6 +9,7 @@ using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
+using System.Linq.Expressions;
 
 using System.Text;
 using System.Threading;
@@ -231,9 +232,9 @@ internal static class Program
             ("complete bundle redownload", g => g.Repair(true, false)),
             ("complete full redownload", g => g.Repair(false, false)),
         };
-        foreach (var mode in new[] { "origin", "generation", "mod", "path", "prior", "next", "now-next", "missing", "final-edit", "backup-io", "state-io", "rollback-io", "cancel", "cancel-progress" })
+        foreach (var mode in new[] { "origin", "generation", "mod", "path", "prior", "next", "now-next", "missing", "final-edit", "final-edit-no-backup", "backup-io", "backup-io-no-backup", "state-io", "state-io-no-backup", "rollback-io", "rollback-io-no-backup", "cancel", "cancel-progress", "cancel-no-backup", "approved-no-backup" })
             tests.Add(("task5 recovery " + mode, g => g.Recover(mode)));
-        foreach (var mode in new[] { "first-txt", "unowned-txt", "modified-owned", "managed", "bundle", "legacy", "missing-record", "another-mod", "shared-selected", "shared-missing", "duplicate", "state", "epoch", "optional-declined", "origin", "generation", "mod", "path", "prior", "next", "edited", "missing", "now-next" })
+        foreach (var mode in new[] { "first-txt", "unowned-txt", "modified-owned", "managed", "bundle", "legacy", "missing-record", "another-mod", "shared-selected", "shared-missing", "shared-mixed-backup", "shared-mixed-backup-reverse", "shared-all-off", "duplicate", "state", "epoch", "optional-declined", "origin", "generation", "mod", "path", "prior", "next", "edited", "missing", "now-next" })
             tests.Add(("normal sync overwrite " + mode, g => g.OverwriteConflict(mode)));
         foreach (var mode in new[] { "owned", "unowned", "untracked", "missing", "legacy", "bundle" })
             tests.Add(("excluded inventory overlap " + mode, g => g.ExcludedOverlap(mode)));
@@ -247,7 +248,7 @@ internal static class Program
             tests.Add(("task5 installed-set bundle proof " + mode, g => g.BundleProof(mode)));
         foreach (var bundlesOnly in new[] { false, true })
             tests.Add(("task5 force matching unowned " + bundlesOnly, g => g.ForceUnowned(bundlesOnly)));
-        foreach (var mode in new[] { "volume", "original-bytes", "final-304" })
+        foreach (var mode in new[] { "volume", "original-bytes", "final-304", "original-bytes-no-backup", "final-304-no-backup" })
             tests.Add(("task5 recovery admission " + mode, g => g.RecoveryAdmission(mode)));
         tests.Add(("task5 full repair resumes partial and preserves unrelated staging", g => g.RepairResume()));
         foreach (var bundlesOnly in new[] { false, true })
@@ -264,6 +265,8 @@ internal static class Program
         tests.Add(("v2 staged same-length drift cannot change installed bytes", g => g.StagedDrift("bad bytes")));
         tests.Add(("Wave republish during recovery replan", g => g.PostHashAdmission(true)));
         tests.Add(("Wave capacity drop during recovery", g => g.PostHashAdmission(false)));
+        tests.Add(("Wave republish without retained backup replan", g => g.PostHashAdmissionNoBackup(true)));
+        tests.Add(("Wave capacity drop without retained backup", g => g.PostHashAdmissionNoBackup(false)));
         tests.Add(("r1 task5 bundle panel dispatch preserves dirty delta", g => g.DirtyBundleDispatch()));
         var live = Environment.GetEnvironmentVariable("CONVOY_PUBLISHER_URL");
         if (!string.IsNullOrEmpty(live))
@@ -1888,7 +1891,7 @@ internal static class Program
         private static extern int chmod(string path, uint mode);
 
         private string RecoveryDir => Path.Combine(Path.GetDirectoryName(StateFile)!, "recovery");
-        private string[] RecoveryCopies() => Directory.Exists(RecoveryDir) ? Directory.GetFiles(RecoveryDir, "*.dll") : Array.Empty<string>();
+        private string[] RecoveryCopies() => Directory.Exists(RecoveryDir) ? Directory.GetFiles(RecoveryDir, "*", SearchOption.TopDirectoryOnly) : Array.Empty<string>();
         private const string NewDirectoryAsset = "BepInEx/plugins/new-directory/nested/new.dll";
 
         public void Recover(string mode)
@@ -1900,7 +1903,8 @@ internal static class Program
             Check(ConvoyState.Load().Mods.Single().Files.Single().Owned == false, "reuse adopted ownership");
             _server.ExpectObjects();
             var mod = new ManifestMod { Id = Id, Version = "replacement" }.Add(First, "new bytes");
-            var stateFailure = mode == "state-io" || mode == "rollback-io";
+            var backupOff = mode.EndsWith("-no-backup", StringComparison.Ordinal) || mode == "approved-no-backup";
+            var stateFailure = mode == "state-io" || mode == "state-io-no-backup" || mode == "rollback-io" || mode == "rollback-io-no-backup";
             if (stateFailure) mod.Add(NewDirectoryAsset, "new DLL");
             _server.Publish(mod);
             var plan = Plan();
@@ -1909,20 +1913,21 @@ internal static class Program
             var grant = new ReplacementConsent(mode == "origin" ? "http://127.0.0.1:1" : exactly.Origin,
                 mode == "generation" ? Sha("old generation") : exactly.Generation, mode == "mod" ? Id + 1 : Id,
                 mode == "path" ? First.ToUpperInvariant() : First, mode == "prior" ? Sha("wrong prior") : exactly.PriorXxh3_128,
-                mode == "next" ? Sha("wrong next") : exactly.NextXxh3_128);
+                mode == "next" ? Sha("wrong next") : exactly.NextXxh3_128, !backupOff);
             var progress = new SyncProgress();
             using var cancel = new CancellationTokenSource();
             var cancelled = mode.StartsWith("cancel", StringComparison.Ordinal);
             if (mode == "edited") Write(First, "edited");
             if (mode == "now-next") Write(First, "new bytes");
             if (mode == "missing") File.Delete(Path.Combine(_root, First));
-            if (mode == "final-edit" || cancelled)
+            if (mode == "final-edit" || mode == "final-edit-no-backup" || cancelled)
                 _server.Conditional = () =>
                 {
-                    if (mode == "final-edit" && RecoveryCopies().Length == 1) Write(First, "edited");
+                    if ((mode == "final-edit" && RecoveryCopies().Length == 1)
+                        || (mode == "final-edit-no-backup" && RecoveryCopies().Length == 0)) Write(First, "edited");
                     if (cancelled && RecoveryCopies().Length == 0) cancel.Cancel();
                 };
-            if (mode == "backup-io")
+            if (mode == "backup-io" || mode == "backup-io-no-backup")
             {
                 Directory.CreateDirectory(RecoveryDir);
                 Check(chmod(RecoveryDir, 320) == 0, "could not make backup destination read-only"); // 0500
@@ -1932,9 +1937,9 @@ internal static class Program
             if (stateFailure) SetObserver(progress, "BeforeStateSave", (Action)(() =>
             {
                 saveReached = ReadIfPresent(First) == "new bytes" && ReadIfPresent(NewDirectoryAsset) == "new DLL"
-                    && RecoveryCopies().Length == 1;
+                    && RecoveryCopies().Length == (backupOff ? 0 : 1);
                 Check(!progress.TryCancel(), "cancel was accepted during live apply");
-                if (mode == "rollback-io")
+                if (mode == "rollback-io" || mode == "rollback-io-no-backup")
                 {
                     File.Delete(Path.Combine(_root, First));
                     Directory.CreateDirectory(Path.Combine(_root, First));
@@ -1949,35 +1954,38 @@ internal static class Program
             }
             finally
             {
-                if (mode == "backup-io") chmod(RecoveryDir, 448); // 0700
+                if (mode == "backup-io" || mode == "backup-io-no-backup") chmod(RecoveryDir, 448); // 0700
                 if (stateFailure) chmod(stateDir, 448);
             }
             var copies = RecoveryCopies();
-            if (mode == "approved")
+            if (mode == "approved" || mode == "approved-no-backup" || mode == "backup-io-no-backup")
             {
                 Check(result == SyncResult.RestartRequired, "approved replacement never applied: " + progress.Error);
-                Check(copies.Length == 1 && File.ReadAllText(copies[0]) == "abc" && ReadIfPresent(First) == "new bytes"
-                    && progress.Snapshot().Recovery!.Contains(copies[0]), "wrong durable original or replacement");
+                Check(copies.Length == (backupOff ? 0 : 1) && ReadIfPresent(First) == "new bytes"
+                    && (backupOff || (Path.GetExtension(copies[0]) == ".dll" && File.ReadAllText(copies[0]) == "abc"
+                    && progress.Snapshot().Recovery!.Contains(copies[0]))), "wrong durable original or replacement");
+                if (backupOff) Check(progress.Snapshot().Recovery == null, "backup-off success reported a recovery notice");
                 Check(ConvoyState.Load().Mods.Single().Files.Single().Owned == true, "approved replacement did not acquire ownership");
                 _server.ExpectObjects(Sha("new bytes"));
                 _server.Publish();
-                Check(Run() == SyncResult.RestartRequired && ReadIfPresent(First) == null && File.ReadAllText(copies[0]) == "abc", "uninstall failed to remove approved replacement or removed recovery copy");
+                Check(Run() == SyncResult.RestartRequired && ReadIfPresent(First) == null
+                    && (backupOff || File.ReadAllText(copies[0]) == "abc"), "uninstall failed to remove approved replacement or removed recovery copy");
                 return;
             }
-            var retained = stateFailure || mode == "final-edit";
+            var retained = !backupOff && (stateFailure || mode == "final-edit");
             Check(result == (cancelled ? SyncResult.Cancelled : SyncResult.Failed) && ReadState() == previous
                 && copies.Length == (retained ? 1 : 0), "unapproved/failed replacement changed state or made wrong backup: " + progress.Error);
-            var expect = mode == "edited" || mode == "final-edit" ? "edited" : mode == "now-next" ? "new bytes" : mode == "missing" || mode == "rollback-io" ? null : "abc";
+            var expect = mode == "edited" || mode == "final-edit" || mode == "final-edit-no-backup" ? "edited" : mode == "now-next" ? "new bytes" : mode == "missing" || mode == "rollback-io" || mode == "rollback-io-no-backup" ? null : "abc";
             Check(ReadIfPresent(First) == expect, "unapproved/failed replacement changed preimage");
             if (retained) Check(File.ReadAllText(copies[0]) == "abc" && progress.Error!.Contains(copies[0]), "original not retained or location absent");
             if (stateFailure) Check(saveReached && !Directory.Exists(Path.Combine(_root, "BepInEx/plugins/new-directory")), "real mutation/state failure did not roll back the new directory tree");
-            if (mode == "rollback-io")
+            if (mode == "rollback-io" || mode == "rollback-io-no-backup")
             {
                 var rollbackCopy = Directory.GetFiles(Path.GetDirectoryName(Path.Combine(_root, First))!, "*.convoy-old-*").Single();
                 Check(File.ReadAllText(rollbackCopy) == "abc" && progress.Error!.Contains(rollbackCopy) && progress.Error.Contains("Could not restore"), "actual rollback failure or recovery path not reported");
             }
             if (mode == "backup-io") Check(progress.Error!.Contains("Could not back up"), "real backup I/O failure not surfaced");
-            _server.ExpectObjects(stateFailure ? new[] { Sha("new bytes"), Sha("new DLL") } : retained || cancelled || mode == "backup-io" ? new[] { Sha("new bytes") } : Array.Empty<string>());
+            _server.ExpectObjects(stateFailure ? new[] { Sha("new bytes"), Sha("new DLL") } : retained || cancelled || mode == "backup-io" || mode == "backup-io-no-backup" || mode == "final-edit-no-backup" ? new[] { Sha("new bytes") } : Array.Empty<string>());
         }
 
         public void OverwriteConflict(string mode)
@@ -2025,16 +2033,26 @@ internal static class Program
                 && RecoveryCopies().Length == 0, "empty consent mutated install");
             _server.ExpectObjects();
             var grants = plan.Replacements.ToList();
+            var keepBackup = mode != "shared-all-off";
+            if (mode == "shared-mixed-backup-reverse")
+                keepBackup = false;
             var exact = grants[0];
             grants[0] = new ReplacementConsent(mode == "origin" ? "http://127.0.0.1:1" : exact.Origin,
                 mode == "generation" ? Sha("old generation") : exact.Generation, mode == "mod" ? Id + 99 : exact.ModId,
                 mode == "path" ? path.ToUpperInvariant() : path, mode == "prior" ? Sha("wrong prior") : exact.PriorXxh3_128,
-                mode == "next" ? Sha("wrong next") : exact.NextXxh3_128);
+                mode == "next" ? Sha("wrong next") : exact.NextXxh3_128, keepBackup);
             if (mode == "edited") Write(path, "edited bytes");
             if (mode == "missing") File.Delete(Path.Combine(_root, path));
             if (mode == "now-next") Write(path, "new bytes");
             var observed = ReadIfPresent(path);
             if (mode == "shared-missing") grants.RemoveAt(1);
+            if (shared && grants.Count > 1 && mode != "shared-missing")
+            {
+                var second = grants[1];
+                grants[1] = new ReplacementConsent(second.Origin, second.Generation, second.ModId, second.Path,
+                    second.PriorXxh3_128, second.NextXxh3_128,
+                    mode == "shared-mixed-backup-reverse");
+            }
             if (mode == "duplicate") grants.Add(grants[0]);
             if (mode == "state")
             {
@@ -2061,7 +2079,8 @@ internal static class Program
             var applied = mode == "bundle" ? SyncResult.Applied : SyncResult.RestartRequired;
             Check(result == applied && ReadIfPresent(path) == "new bytes", "approved conflict not applied: " + result);
             Check(ConvoyState.Load().Mods.SelectMany(m => m.Files).Where(f => f.Path == path).All(f => f.Owned == true), "approved write not owned by all contributors");
-            Check(RecoveryCopies().Length == 1 && File.ReadAllText(RecoveryCopies()[0]) == "local bytes", "original backup missing");
+            var expectedCopies = mode == "shared-all-off" ? 0 : 1;
+            Check(RecoveryCopies().Length == expectedCopies && (expectedCopies == 0 || (Path.GetExtension(RecoveryCopies()[0]) == Path.GetExtension(path) && File.ReadAllText(RecoveryCopies()[0]) == "local bytes")), "original backup choice was not applied");
             _server.ExpectObjects(Sha("new bytes"));
             next = new ManifestMod { Id = Id, Version = "next" }.Add(path, "later bytes");
             if (shared) _server.Publish(next, new ManifestMod { Id = Id + 1, Version = "next" }.Add(path, "later bytes"));
@@ -2070,7 +2089,7 @@ internal static class Program
             Check(plan.Replacements.Count == 0 && Run(plan) == applied && ReadIfPresent(path) == "later bytes", "owned update required renewed consent");
             _server.ExpectObjects(Sha("later bytes"));
             _server.Publish();
-            Check(Run() == applied && ReadIfPresent(path) == null && RecoveryCopies().Length == 1, "owned removal failed or deleted backup");
+            Check(Run() == applied && ReadIfPresent(path) == null && RecoveryCopies().Length == expectedCopies, "owned removal failed or deleted backup");
             _server.ExpectObjects();
         }
 
@@ -2210,8 +2229,15 @@ internal static class Program
             Check(candidate == null, "uppercase configuration offered overwrite consent");
             var approvals = 0;
             var before = ReadState();
+            var decisionType = typeof(SyncEngine).Assembly.GetType("Convoy.ReplacementDecision", true)!;
+            var callbackType = typeof(Func<,,>).MakeGenericType(typeof(DeliveryAsset), typeof(DeliveryAsset), decisionType);
+            var left = Expression.Parameter(typeof(DeliveryAsset), "left");
+            var right = Expression.Parameter(typeof(DeliveryAsset), "right");
+            var mark = Expression.Call(Expression.Constant((Action)(() => approvals++)), typeof(Action).GetMethod("Invoke")!);
+            var callback = Expression.Lambda(callbackType,
+                Expression.Block(mark, Expression.Constant(Enum.Parse(decisionType, "Overwrite"), decisionType)), left, right).Compile();
             Call("PreflightWithConsent", new Dictionary<string, DeliveryAsset> { [path] = asset }, Array.Empty<ModFileState>(),
-                Array.Empty<ModFileState>(), (Func<DeliveryAsset, DeliveryAsset, bool>)((_, __) => { approvals++; return true; }), false);
+                Array.Empty<ModFileState>(), callback, false);
             Check(approvals == 0 && ((ModFileState)Call("Record", asset)!).Owned == false,
                 "uppercase configuration consumed consent or adopted ownership");
             Call("Apply", (Action<string, Stream>)((_, __) => throw new InvalidOperationException("protected file requested bytes")), (Action)(() => { }));
@@ -2317,21 +2343,25 @@ internal static class Program
             var before = ReadState();
             _server.Publish(new ManifestMod { Id = Id }.Add(First, "new bytes"));
             var plan = Plan();
+            var backupOff = mode.EndsWith("-no-backup", StringComparison.Ordinal);
+            var admissionMode = backupOff ? mode.Substring(0, mode.Length - "-no-backup".Length) : mode;
             var flags = BindingFlags.Instance | BindingFlags.NonPublic;
             var free = long.MaxValue;
-            if (mode == "volume") typeof(SyncEngine).GetProperty("VolumeIdentity", flags)!.SetValue(_engine,
+            if (admissionMode == "volume") typeof(SyncEngine).GetProperty("VolumeIdentity", flags)!.SetValue(_engine,
                 (Func<string, string>)(target => target.StartsWith(RecoveryDir + Path.DirectorySeparatorChar, StringComparison.Ordinal) ? "other" : "game"));
-            if (mode == "original-bytes") free = 128 * 1024;
-            if (mode == "final-304") _server.Conditional = () => { if (RecoveryCopies().Length == 1) Interlocked.Exchange(ref free, 0); };
+            if (admissionMode == "original-bytes") free = backupOff ? 1 : 128 * 1024;
+            if (admissionMode == "final-304") _server.Conditional = () => { if (RecoveryCopies().Length == (backupOff ? 0 : 1)) Interlocked.Exchange(ref free, 0); };
             typeof(SyncEngine).GetProperty("AvailableSpace", flags)!.SetValue(_engine, (Func<string, long>)(_ => Interlocked.Read(ref free)));
             var progress = new SyncProgress();
-            Check(_engine.ExecuteSync(plan, new List<long> { Id }, new HashSet<long>(), plan.Replacements, progress) == SyncResult.Failed
-                && progress.Error!.Contains(mode == "volume" ? "same volume" : "free space"), "backup was omitted from admission");
+            var grants = plan.Replacements.Select(c => new ReplacementConsent(c.Origin, c.Generation, c.ModId, c.Path,
+                c.PriorXxh3_128, c.NextXxh3_128, !backupOff)).ToArray();
+            Check(_engine.ExecuteSync(plan, new List<long> { Id }, new HashSet<long>(), grants, progress) == SyncResult.Failed
+                && progress.Error!.Contains(admissionMode == "volume" ? "same volume" : "free space"), "backup was omitted from admission");
             Check(ReadState() == before && ReadIfPresent(First) == bytes, "recovery admission mutated live bytes/state");
             var copies = RecoveryCopies();
-            Check(copies.Length == (mode == "final-304" ? 1 : 0), "admission made incorrect recovery copies");
+            Check(copies.Length == (backupOff ? 0 : admissionMode == "final-304" ? 1 : 0), "admission made incorrect recovery copies");
             if (copies.Length == 1) Check(File.ReadAllText(copies[0]) == bytes, "verified original was not retained after failed admission");
-            _server.ExpectObjects(mode == "volume" ? Array.Empty<string>() : new[] { Sha("new bytes") });
+            _server.ExpectObjects(admissionMode == "volume" ? Array.Empty<string>() : new[] { Sha("new bytes") });
         }
 
         public void RepairResume()
@@ -2526,6 +2556,36 @@ internal static class Program
             Check(progress.Snapshot().CanCancel && ReadState() == state && ReadIfPresent(First) == "abc"
                 && File.ReadAllText(epoch) == epochBefore && File.ReadAllText(RecoveryCopies().Single()) == "abc"
                 && !Directory.EnumerateFiles(_root, "*.convoy-old-*", SearchOption.AllDirectories).Any(), "failed admission mutated state/epoch/live files or removed recovery");
+            _server.ExpectObjects(Sha("new bytes"));
+        }
+
+        public void PostHashAdmissionNoBackup(bool republish)
+        {
+            Fresh();
+            Write(First, "abc");
+            _server.Publish(Required());
+            Check(Run() == SyncResult.UpToDate, "missing original v2 proof");
+            var state = ReadState();
+            _server.Publish(new ManifestMod { Id = Id, Version = "update" }.Add(First, "new bytes"));
+            var plan = Plan();
+            var progress = new SyncProgress();
+            var free = long.MaxValue;
+            var changed = 0;
+            SetObserver(progress, "BeforeObjectRead", (Action<long>)(_ =>
+            {
+                if (Interlocked.Exchange(ref changed, 1) != 0) return;
+                if (republish) _server.PublishWithoutClearing(new ManifestMod { Id = Id, Version = "new generation" }.Add(First, "later bytes"));
+                else Interlocked.Exchange(ref free, 0);
+            }));
+            typeof(SyncEngine).GetProperty("AvailableSpace", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(_engine,
+                (Func<string, long>)(_ => Interlocked.Read(ref free)));
+            var grants = plan.Replacements.Select(c => new ReplacementConsent(c.Origin, c.Generation, c.ModId, c.Path,
+                c.PriorXxh3_128, c.NextXxh3_128, false)).ToArray();
+            var result = _engine.ExecuteSync(plan, new List<long> { Id }, new HashSet<long>(), grants, progress);
+            Check(republish ? result == SyncResult.Replan : result == SyncResult.Failed && progress.Error!.Contains("free space"),
+                "backup-off final publication/admission gate was bypassed");
+            Check(ReadState() == state && ReadIfPresent(First) == "abc" && RecoveryCopies().Length == 0,
+                "backup-off publication/admission failure mutated state, live bytes, or retained a copy");
             _server.ExpectObjects(Sha("new bytes"));
         }
 

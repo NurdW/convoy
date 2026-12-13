@@ -8,6 +8,8 @@ using System.Linq;
 
 namespace Convoy
 {
+    internal enum ReplacementDecision { Deny, Overwrite, BackupAndOverwrite }
+
     // Preflight the whole operation before granting any filesystem mutation authority.
     internal sealed class SyncFiles
     {
@@ -141,7 +143,7 @@ namespace Convoy
             IEnumerable<ModFileState> removed) => PreflightWithConsent(incoming, retained, removed, null, false);
 
         internal void PreflightWithConsent(Dictionary<string, DeliveryAsset> incoming, IEnumerable<ModFileState> retained,
-            IEnumerable<ModFileState> removed, Func<DeliveryAsset, DeliveryAsset, bool>? approved, bool repair)
+            IEnumerable<ModFileState> removed, Func<DeliveryAsset, DeliveryAsset, ReplacementDecision>? approved, bool repair)
             => PreflightCore(incoming, retained, removed, approved, repair, null);
 
         internal void PreflightVerifiedRepair(Dictionary<string, DeliveryAsset> incoming, IEnumerable<ModFileState> retained,
@@ -149,7 +151,7 @@ namespace Convoy
             => PreflightCore(incoming, retained, Array.Empty<ModFileState>(), null, true, approvedOwnedRepair);
 
         private void PreflightCore(Dictionary<string, DeliveryAsset> incoming, IEnumerable<ModFileState> retained,
-            IEnumerable<ModFileState> removed, Func<DeliveryAsset, DeliveryAsset, bool>? approved, bool repair,
+            IEnumerable<ModFileState> removed, Func<DeliveryAsset, DeliveryAsset, ReplacementDecision>? approved, bool repair,
             Func<DeliveryAsset, DeliveryAsset?, bool>? approvedOwnedRepair)
         {
             Progress?.SetPhase("Checking installed files");
@@ -215,9 +217,13 @@ namespace Convoy
                 var replaced = false;
                 if (!verifiedRepair && RequiresReplacement(pair.Value, actual))
                 {
-                    if (kept.Contains(pair.Key) || approved?.Invoke(pair.Value, actual!) != true)
+                    if (kept.Contains(pair.Key))
                         throw new InvalidOperationException("Local file ownership conflict: " + pair.Key);
-                    _recovery.Add(pair.Key, RecoveryDirectory + "/" + Guid.NewGuid().ToString("N") + ".dll");
+                    var decision = approved?.Invoke(pair.Value, actual!) ?? ReplacementDecision.Deny;
+                    if (decision == ReplacementDecision.Deny)
+                        throw new InvalidOperationException("Local file ownership conflict: " + pair.Key);
+                    if (decision == ReplacementDecision.BackupAndOverwrite)
+                        _recovery.Add(pair.Key, RecoveryDirectory + "/" + Guid.NewGuid().ToString("N") + Path.GetExtension(pair.Key));
                     replaced = true;
                 }
                 if (repair && !exists && old != null && !owned && !Configuration(pair.Key))
@@ -309,7 +315,7 @@ namespace Convoy
         internal IEnumerable<string> RecoveryPaths => _recovery.Values;
         internal long RecoveryBytes => _recovery.Keys.Sum(path => checked(_observed[path]!.Length + 4096));
         internal long PendingRecoveryBytes => _verifiedRecovery.Count == _recovery.Count ? 0 : RecoveryBytes;
-        internal string? RecoveryNotice => _verifiedRecovery.Count == 0 ? null : "Original plugin backups: " + string.Join("; ", _verifiedRecovery);
+        internal string? RecoveryNotice => _verifiedRecovery.Count == 0 ? null : "Original file backups: " + string.Join("; ", _verifiedRecovery);
         internal IEnumerable<string> Writes => _writes;
         internal IEnumerable<string> Mutations => _writes.Concat(_deletes).Distinct(StringComparer.Ordinal);
         internal int RemovalCount => _deletes.Count;
