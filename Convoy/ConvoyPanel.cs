@@ -45,29 +45,17 @@ namespace Convoy
         private Vector2 _statusScroll;
         private Vector2 _modsScroll;
 
-        // Cached IMGUI resources
-        private Texture2D? _overlayTex;
-        private Texture2D? _panelBgTex;
-        private Texture2D? _tabActiveTex;
-        private GUIStyle? _panelStyle;
-        private GUIStyle? _titleStyle;
-        private GUIStyle? _headerStyle;
-        private GUIStyle? _modStyle;
-        private GUIStyle? _tabStyle;
-        private GUIStyle? _tabActiveStyle;
-        private GUIStyle? _infoStyle;
-        private GUIStyle? _infoValueStyle;
-        private GUIStyle? _dirtyStyle;
-        private GUIStyle? _greenValueStyle;
-        private GUIStyle? _yellowValueStyle;
-        private GUIStyle? _redValueStyle;
+        // The visual skin, supplied by the plugin on every draw; styles are rebuilt by the
+        // plugin when the screen scale changes.
+        private ConvoySkin _s = null!;
 
-        private const float PanelWidth = 500f;
-        private const float PanelMaxHeight = 600f;
-        private const float LineHeight = 26f;
-        private const float Padding = 16f;
-        private const float IndentWidth = 28f;
-        private const float TabHeight = 32f;
+        // Layout metrics in real pixels: design sizes scaled to the current screen.
+        private float PanelWidth => _s.U(500);
+        private float PanelMaxHeight => _s.U(600);
+        private float LineHeight => _s.U(26);
+        private float Padding => _s.U(16);
+        private float IndentWidth => _s.U(28);
+        private float TabHeight => _s.U(32);
 
         public bool IsOpen => _open;
 
@@ -182,109 +170,62 @@ namespace Convoy
             }
         }
 
-        private void EnsureStyles()
-        {
-            if (_panelStyle != null) return;
-
-            _overlayTex = new Texture2D(1, 1);
-            _overlayTex.SetPixel(0, 0, new Color(0, 0, 0, 0.7f));
-            _overlayTex.Apply();
-
-            _panelBgTex = new Texture2D(1, 1);
-            _panelBgTex.SetPixel(0, 0, new Color(0.15f, 0.15f, 0.15f, 0.95f));
-            _panelBgTex.Apply();
-
-            _tabActiveTex = new Texture2D(1, 1);
-            _tabActiveTex.SetPixel(0, 0, new Color(0.25f, 0.25f, 0.25f, 1f));
-            _tabActiveTex.Apply();
-
-            _panelStyle = new GUIStyle { normal = { background = _panelBgTex } };
-            _titleStyle = new GUIStyle(GUI.skin.label)
-            {
-                fontSize = 20, fontStyle = FontStyle.Bold,
-                alignment = TextAnchor.MiddleCenter,
-                normal = { textColor = Color.white }
-            };
-            _headerStyle = new GUIStyle(GUI.skin.label)
-            {
-                fontSize = 14, fontStyle = FontStyle.Bold,
-                normal = { textColor = new Color(0.9f, 0.9f, 0.9f, 1f) }
-            };
-            _modStyle = new GUIStyle(GUI.skin.label)
-            {
-                fontSize = 13,
-                normal = { textColor = new Color(0.8f, 0.8f, 0.8f, 1f) }
-            };
-            _tabStyle = new GUIStyle(GUI.skin.label)
-            {
-                fontSize = 14, fontStyle = FontStyle.Bold,
-                alignment = TextAnchor.MiddleCenter,
-                normal = { textColor = new Color(0.6f, 0.6f, 0.6f, 1f) }
-            };
-            _tabActiveStyle = new GUIStyle(GUI.skin.label)
-            {
-                fontSize = 14, fontStyle = FontStyle.Bold,
-                alignment = TextAnchor.MiddleCenter,
-                normal = { textColor = Color.white, background = _tabActiveTex }
-            };
-            _infoStyle = new GUIStyle(GUI.skin.label)
-            {
-                fontSize = 13,
-                normal = { textColor = new Color(0.6f, 0.6f, 0.6f, 1f) }
-            };
-            _infoValueStyle = new GUIStyle(GUI.skin.label)
-            {
-                fontSize = 13,
-                normal = { textColor = new Color(0.9f, 0.9f, 0.9f, 1f) }
-            };
-            _dirtyStyle = new GUIStyle(GUI.skin.label)
-            {
-                fontSize = 13,
-                normal = { textColor = Color.yellow }
-            };
-            _greenValueStyle = new GUIStyle(_infoValueStyle) { normal = { textColor = Color.green } };
-            _yellowValueStyle = new GUIStyle(_infoValueStyle) { normal = { textColor = Color.yellow } };
-            _redValueStyle = new GUIStyle(_infoValueStyle) { normal = { textColor = Color.red } };
-        }
-
-        public void DrawPanel()
+        public void DrawPanel(ConvoySkin skin)
         {
             if (!_open) return;
-            EnsureStyles();
+            _s = skin;
 
-            GUI.DrawTexture(new Rect(0, 0, Screen.width, Screen.height), _overlayTex!);
+            // Swap in the skin so scroll views and any stock control pick it up, restore after.
+            var previousSkin = GUI.skin;
+            GUI.skin = skin.GuiSkin;
+            try
+            {
+                DrawPanelBody(skin);
+            }
+            finally
+            {
+                GUI.skin = previousSkin;
+            }
+        }
 
-            float panelHeight = PanelMaxHeight;
-            float panelX = (Screen.width - PanelWidth) / 2f;
+        private void DrawPanelBody(ConvoySkin s)
+        {
+            GUI.DrawTexture(new Rect(0, 0, Screen.width, Screen.height), s.OverlayTex);
+
+            float panelWidth = PanelWidth;
+            float panelHeight = Mathf.Min(PanelMaxHeight, Screen.height - s.U(48));
+            float panelX = (Screen.width - panelWidth) / 2f;
             float panelY = (Screen.height - panelHeight) / 2f;
-            var panelRect = new Rect(panelX, panelY, PanelWidth, panelHeight);
+            var panelRect = new Rect(panelX, panelY, panelWidth, panelHeight);
 
-            GUI.Box(panelRect, "", _panelStyle!);
+            float shadow = s.U(24);
+            GUI.Box(new Rect(panelX - shadow, panelY - shadow, panelWidth + shadow * 2, panelHeight + shadow * 2), "", s.Shadow);
+            GUI.Box(panelRect, "", s.Window);
 
-            // Title
-            float y = panelY + Padding;
-            GUI.Label(new Rect(panelX, y, PanelWidth, 30f), "Convoy", _titleStyle!);
-
-            // Close button
-            if (GUI.Button(new Rect(panelX + PanelWidth - 36, y, 24, 24), "X"))
+            // Title bar: wordmark left, version beside it, close on the right.
+            float titleY = panelY + s.U(12);
+            GUI.Label(new Rect(panelX + s.U(16), titleY, panelWidth - s.U(120), s.U(28)), "Convoy", s.Title);
+            float titleW = s.Title.CalcSize(new GUIContent("Convoy")).x;
+            GUI.Label(new Rect(panelX + s.U(26) + titleW, titleY + s.U(5), s.U(160), s.U(20)),
+                VersionInfo.Version, s.VersionText);
+            if (GUI.Button(new Rect(panelX + panelWidth - s.U(44), titleY, s.U(28), s.U(28)), "×", s.CloseButton))
                 _open = false;
 
-            y += 36f;
-
-            // Tab bar
-            float tabWidth = (PanelWidth - Padding * 2) / 2f;
-            float tabX = panelX + Padding;
-            if (GUI.Button(new Rect(tabX, y, tabWidth, TabHeight), "Status",
-                _activeTab == Tab.Status ? _tabActiveStyle! : _tabStyle!))
+            // Segmented tab bar.
+            float innerWidth = panelWidth - Padding * 2;
+            float tabY = panelY + s.U(50);
+            GUI.Box(new Rect(panelX + Padding, tabY, innerWidth, TabHeight + s.U(6)), "", s.TabBar);
+            float tabW = (innerWidth - s.U(6)) / 2f;
+            float tabX = panelX + Padding + s.U(3);
+            if (GUI.Button(new Rect(tabX, tabY + s.U(3), tabW, TabHeight), "Status",
+                _activeTab == Tab.Status ? s.TabActive : s.Tab))
                 _activeTab = Tab.Status;
-            if (GUI.Button(new Rect(tabX + tabWidth, y, tabWidth, TabHeight), "Mods",
-                _activeTab == Tab.Mods ? _tabActiveStyle! : _tabStyle!))
+            if (GUI.Button(new Rect(tabX + tabW, tabY + s.U(3), tabW, TabHeight), "Mods",
+                _activeTab == Tab.Mods ? s.TabActive : s.Tab))
                 _activeTab = Tab.Mods;
 
-            y += TabHeight + 8f;
-
-            float contentTop = y;
-            float buttonAreaHeight = _activeTab == Tab.Status ? 172f : 108f;
+            float contentTop = tabY + TabHeight + s.U(14);
+            float buttonAreaHeight = _activeTab == Tab.Status ? s.U(152) : s.U(84);
             float contentHeight = panelY + panelHeight - contentTop - Padding - buttonAreaHeight;
 
             switch (_activeTab)
@@ -300,15 +241,15 @@ namespace Convoy
             }
         }
 
-        private GUIStyle StatusValueStyle(SyncResult? result)
+        private GUIStyle StatusBadgeStyle(SyncResult? result)
         {
             switch (result)
             {
                 case SyncResult.Applied:
-                case SyncResult.UpToDate: return _greenValueStyle!;
-                case SyncResult.RestartRequired: return _yellowValueStyle!;
-                case SyncResult.Failed: return _redValueStyle!;
-                default: return _infoValueStyle!;
+                case SyncResult.UpToDate: return _s.BadgeGreen;
+                case SyncResult.RestartRequired: return _s.BadgeYellow;
+                case SyncResult.Failed: return _s.BadgeRed;
+                default: return _s.BadgeNeutral;
             }
         }
 
@@ -316,131 +257,169 @@ namespace Convoy
 
         private void DrawStatusTab(float panelX, float top, float height)
         {
+            var s = _s;
             float innerWidth = PanelWidth - Padding * 2;
+            float contentW = innerWidth - s.U(20);
             float y = 0f;
 
-            // Header info lines: (label, value, style)
+            // Header info lines: (label, value, style). The Last Sync row is a badge, drawn separately.
             var lines = new List<(string label, string value, GUIStyle style)>();
 
-            lines.Add(("Convoy", VersionInfo.Version, _infoValueStyle!));
+            lines.Add(("Convoy", VersionInfo.Version, s.Value));
             if (_outcome?.QuartermasterVersion != null)
-                lines.Add(("Quartermaster", _outcome.QuartermasterVersion, _infoValueStyle!));
+                lines.Add(("Quartermaster", _outcome.QuartermasterVersion, s.Value));
             if (_outcome?.SptVersion != null)
-                lines.Add(("SPT", _outcome.SptVersion, _infoValueStyle!));
+                lines.Add(("SPT", _outcome.SptVersion, s.Value));
             if (_outcome?.ServerUrl != null)
-                lines.Add(("Server", _outcome.ServerUrl, _infoValueStyle!));
+                lines.Add(("Server", _outcome.ServerUrl, s.Value));
 
+            string? statusText = null;
             if (_outcome != null)
             {
-                var statusLabel = _outcome.Result switch
+                statusText = _outcome.Result switch
                 {
                     SyncResult.UpToDate => "Up to date",
-                     SyncResult.Applied => "Updated",
+                    SyncResult.Applied => "Updated",
                     SyncResult.RestartRequired => "Updated — restart required",
                     SyncResult.Failed => "Failed",
                     _ => "Unknown"
                 };
-                lines.Add(("Last Sync", statusLabel, StatusValueStyle(_outcome.Result)));
                 if (_outcome.Recovery != null)
-                    lines.Add(("Recovery", _outcome.Recovery, _infoValueStyle!));
+                    lines.Add(("Recovery", _outcome.Recovery, s.Value));
                 if (_outcome.Result == SyncResult.Failed && !string.IsNullOrEmpty(_outcome.Error))
-                    lines.Add(("Error", _outcome.Error!, _redValueStyle!));
+                    lines.Add(("Error", _outcome.Error!, s.RedText));
             }
 
             var recoveryToCopy = RecoveryToCopy(_outcome?.Recovery);
-            float headerHeight = lines.Count * LineHeight + 8f + (recoveryToCopy == null ? 0f : LineHeight);
-
-            // Mod listing
+            float copyHeight = recoveryToCopy == null ? 0f : s.U(30);
+            int infoRows = lines.Count + (statusText == null ? 0 : 1);
+            float headerHeight = infoRows * LineHeight + copyHeight + s.U(16);
             float modListHeight = CalculateModListHeight();
-            float verificationHeight = _verification == null ? 0f
-                : (3 + _verification.Issues.Count * 2 + (_verification.RevisionChangedModIds.Count > 0 ? 1 : 0)
-                    + (_confirmVerificationRepair ? 2 : 0)) * LineHeight;
-            float totalContent = headerHeight + modListHeight + verificationHeight;
+            float verificationHeight = CalculateVerificationHeight();
+            float totalContent = headerHeight + s.U(10) + verificationHeight + modListHeight;
 
             var scrollRect = new Rect(panelX + Padding, top, innerWidth, height);
-            var contentRect = new Rect(0, 0, innerWidth - 20f, totalContent);
+            var contentRect = new Rect(0, 0, contentW, totalContent);
             _statusScroll = GUI.BeginScrollView(scrollRect, _statusScroll, contentRect);
 
-            float labelWidth = 120f;
+            // Info card: label/value rows, the sync status as a coloured badge.
+            GUI.Box(new Rect(0, y, contentW, headerHeight), "", s.Card);
+            float rx = s.U(12);
+            float rw = contentW - s.U(24);
+            float labelW = s.U(120);
+            float ry = y + s.U(6);
             foreach (var (label, value, style) in lines)
             {
-                GUI.Label(new Rect(0, y, labelWidth, LineHeight), label, _infoStyle!);
-                GUI.Label(new Rect(labelWidth, y, innerWidth - labelWidth - 20f, LineHeight), value, style);
-                y += LineHeight;
+                GUI.Label(new Rect(rx, ry, labelW, LineHeight), label, s.Muted);
+                GUI.Label(new Rect(rx + labelW, ry, rw - labelW, LineHeight), value, style);
+                ry += LineHeight;
+            }
+            if (statusText != null)
+            {
+                var badge = StatusBadgeStyle(_outcome!.Result);
+                GUI.Label(new Rect(rx, ry, labelW, LineHeight), "Last Sync", s.Muted);
+                float badgeWidth = badge.CalcSize(new GUIContent(statusText)).x;
+                GUI.Label(new Rect(rx + labelW, ry + (LineHeight - s.U(20)) / 2f, badgeWidth, s.U(20)),
+                    statusText, badge);
+                ry += LineHeight;
             }
             if (recoveryToCopy != null)
             {
-                if (GUI.Button(new Rect(0, y, innerWidth - 20f, LineHeight), "Copy original file backup paths"))
+                if (GUI.Button(new Rect(rx, ry, rw, s.U(26)), "Copy original file backup paths", s.Ghost))
                     GUIUtility.systemCopyBuffer = recoveryToCopy;
-                y += LineHeight;
             }
-            y += 8f;
+            y += headerHeight + s.U(10);
 
-            y = DrawVerification(y, innerWidth - 20f);
+            y = DrawVerification(y, contentW);
 
-            // Installed mods grouped
-            DrawModList(y, innerWidth - 20f, readOnly: true);
+            // Installed mods, one card per group.
+            DrawModList(y, contentW, readOnly: true);
 
             GUI.EndScrollView();
         }
 
+        private float CalculateVerificationHeight()
+        {
+            if (_verification == null) return 0f;
+            int rows = 1 + (_verification.RevisionChangedModIds.Count > 0 ? 1 : 0)
+                + _verification.Issues.Count * 2;
+            if (VerificationEditable() && _repairSelected.Count > 0)
+                rows += _confirmVerificationRepair ? 2 : 1;
+            return rows * LineHeight + _s.U(12) + _s.U(10);
+        }
+
+        private bool VerificationEditable() => !_isInRaid() && !_isSyncInProgress();
+
         private float DrawVerification(float y, float width)
         {
             if (_verification == null) return y;
-            var editable = !_isInRaid() && !_isSyncInProgress();
-            GUI.Label(new Rect(0, y, width, LineHeight), _verification.Issues.Count == 0
+            var s = _s;
+            var editable = VerificationEditable();
+            float cardHeight = CalculateVerificationHeight() - s.U(10);
+
+            GUI.Box(new Rect(0, y, width, cardHeight), "", s.Card);
+            float rx = s.U(12);
+            float rw = width - s.U(24);
+            float ry = y + s.U(4);
+
+            GUI.Label(new Rect(rx, ry, rw, LineHeight), _verification.Issues.Count == 0
                 ? "Last verification: tracked files match installed revision"
-                : $"Last verification: {_verification.Issues.Count} file issue(s)", _headerStyle!);
-            y += LineHeight;
+                : $"Last verification: {_verification.Issues.Count} file issue(s)", s.GroupHeader);
+            ry += LineHeight;
             if (_verification.RevisionChangedModIds.Count > 0)
             {
-                GUI.Label(new Rect(0, y, width, LineHeight), "Published revisions changed — use Sync Now", _yellowValueStyle!);
-                y += LineHeight;
+                GUI.Label(new Rect(rx, ry, rw, LineHeight), "Published revisions changed — use Sync Now", s.YellowText);
+                ry += LineHeight;
             }
             foreach (var issue in _verification.Issues)
             {
                 var selected = _repairSelected.Contains(issue.Path);
                 if (editable && issue.CanRepair && !_confirmVerificationRepair)
                 {
-                    if (GUI.Toggle(new Rect(0, y, width, LineHeight), selected, issue.Path)) _repairSelected.Add(issue.Path);
+                    if (s.ToggleRow(new Rect(rx, ry, rw, LineHeight), selected, issue.Path, textStyle: s.Value))
+                        _repairSelected.Add(issue.Path);
                     else _repairSelected.Remove(issue.Path);
                 }
-                else GUI.Label(new Rect(0, y, width, LineHeight), (selected ? "[x] " : "") + issue.Path, _infoValueStyle!);
-                y += LineHeight;
-                GUI.Label(new Rect(0, y, width, LineHeight), issue.Kind + " — " + (issue.BlockReason ?? "Owned file; repair available"), _infoStyle!);
-                y += LineHeight;
+                else s.ToggleRow(new Rect(rx, ry, rw, LineHeight), selected, issue.Path, enabled: false, textStyle: s.Value);
+                ry += LineHeight;
+                GUI.Label(new Rect(rx + s.U(26), ry, rw - s.U(26), LineHeight),
+                    issue.Kind + " — " + (issue.BlockReason ?? "Owned file; repair available"), s.Muted);
+                ry += LineHeight;
             }
             if (editable && _repairSelected.Count > 0)
             {
                 if (!_confirmVerificationRepair)
                 {
-                    if (GUI.Button(new Rect(0, y, width, LineHeight), "Repair selected files…")) _confirmVerificationRepair = true;
+                    if (GUI.Button(new Rect(rx, ry, rw, s.U(26)), "Repair selected files…", s.Button))
+                        _confirmVerificationRepair = true;
                 }
                 else
                 {
-                    GUI.Label(new Rect(0, y, width, LineHeight), "Replace selected owned files with catalog bytes?", _yellowValueStyle!);
-                    y += LineHeight;
-                    if (GUI.Button(new Rect(0, y, width / 2, LineHeight), "Confirm repair"))
+                    GUI.Label(new Rect(rx, ry, rw, LineHeight), "Replace selected owned files with catalog bytes?", s.YellowText);
+                    ry += LineHeight;
+                    float half = (rw - s.U(8)) / 2f;
+                    if (GUI.Button(new Rect(rx, ry, half, s.U(26)), "Confirm repair", s.ButtonDanger))
                     {
                         _confirmVerificationRepair = false;
                         _onVerifiedRepair?.Invoke(_repairSelected.ToArray());
                     }
-                    if (GUI.Button(new Rect(width / 2, y, width / 2, LineHeight), "Cancel")) _confirmVerificationRepair = false;
+                    if (GUI.Button(new Rect(rx + half + s.U(8), ry, half, s.U(26)), "Cancel", s.Ghost))
+                        _confirmVerificationRepair = false;
                 }
-                y += LineHeight;
             }
-            return y + LineHeight;
+            return y + cardHeight + s.U(10);
         }
 
         private void DrawModsTab(float panelX, float top, float height)
         {
+            var s = _s;
             float innerWidth = PanelWidth - Padding * 2;
             bool inRaid = _isInRaid();
 
             if (inRaid)
             {
                 GUI.Label(new Rect(panelX + Padding, top, innerWidth, LineHeight),
-                    "(read-only in raid)", _infoStyle!);
+                    "(read-only in raid)", s.Muted);
                 top += LineHeight;
                 height -= LineHeight;
             }
@@ -448,17 +427,17 @@ namespace Convoy
             if (_modsDirty)
             {
                 GUI.Label(new Rect(panelX + Padding, top, innerWidth, LineHeight),
-                    "Changes pending — sync to apply", _dirtyStyle!);
+                    "Changes pending — sync to apply", s.YellowText);
                 top += LineHeight;
                 height -= LineHeight;
             }
 
             float contentHeight = CalculateModsTabHeight();
             var scrollRect = new Rect(panelX + Padding, top, innerWidth, height);
-            var contentRect = new Rect(0, 0, innerWidth - 20f, contentHeight);
+            var contentRect = new Rect(0, 0, innerWidth - s.U(20), contentHeight);
             _modsScroll = GUI.BeginScrollView(scrollRect, _modsScroll, contentRect);
 
-            DrawModsTabContent(innerWidth - 20f, inRaid);
+            DrawModsTabContent(innerWidth - s.U(20), inRaid);
 
             GUI.EndScrollView();
         }
@@ -466,6 +445,7 @@ namespace Convoy
         private void DrawModList(float startY, float width, bool readOnly)
         {
             if (_catalog == null) return;
+            var s = _s;
             float y = startY;
 
             var installedIds = new HashSet<long>(_state.Mods.Select(m => m.Id));
@@ -481,51 +461,55 @@ namespace Convoy
                 bool collapsed = _groupCollapsed.ContainsKey(slug) && _groupCollapsed[slug];
                 var arrow = collapsed ? "▸" : "▾";
 
-                if (GUI.Button(new Rect(0, y, width, LineHeight),
-                    $"{arrow}  {group.Name}  {tierLabel} — {modsInGroup.Count} mods", _headerStyle!))
+                float cardHeight = GroupCardHeight(modsInGroup.Count, collapsed);
+                GUI.Box(new Rect(0, y, width, cardHeight), "", s.Card);
+
+                if (GUI.Button(new Rect(s.U(8), y + s.U(4), width - s.U(16), LineHeight),
+                    $"{arrow}  {group.Name}  {tierLabel} — {modsInGroup.Count} mods", s.GroupHeader))
                     _groupCollapsed[slug] = !collapsed;
-                y += LineHeight;
 
                 if (!collapsed)
                 {
+                    float ry = y + s.U(4) + LineHeight;
                     foreach (var mod in modsInGroup)
                     {
                         var fileCount = installedVersions.TryGetValue(mod.Id, out var ms) ? ms.Files.Count : 0;
-                        GUI.Label(new Rect(IndentWidth, y, width - IndentWidth, LineHeight),
-                            $"{mod.Name} v{mod.Version} — {fileCount} files", _modStyle!);
-                        y += LineHeight;
+                        GUI.Label(new Rect(s.U(30), ry, width - s.U(42), LineHeight),
+                            $"{mod.Name} v{mod.Version} — {fileCount} files", s.Label);
+                        ry += LineHeight;
                     }
                 }
-                y += 4f;
+                y += cardHeight + s.U(6);
             }
         }
 
         private void DrawModsTabContent(float width, bool inRaid)
         {
             if (_catalog == null) return;
+            var s = _s;
             float y = 0f;
 
             var requiredGroups = _catalog.Groups.Where(g => g.Tier == "required").OrderBy(g => g.Name).ToList();
             var optionalGroups = _catalog.Groups.Where(g => g.Tier != "required").OrderBy(g => g.Name).ToList();
 
             if (requiredGroups.Count > 0)
-                y = DrawModsSection(y, width, "__section_required", "Required", requiredGroups, inRaid);
+            {
+                GUI.Label(new Rect(0, y, width, s.U(22)), "REQUIRED", s.SectionHeader);
+                y += s.U(26);
+                y = DrawModsSection(y, width, requiredGroups, inRaid);
+            }
 
             if (optionalGroups.Count > 0)
-                y = DrawModsSection(y, width, "__section_optional", "Optional", optionalGroups, inRaid);
+            {
+                GUI.Label(new Rect(0, y, width, s.U(22)), "OPTIONAL", s.SectionHeader);
+                y += s.U(26);
+                y = DrawModsSection(y, width, optionalGroups, inRaid);
+            }
         }
 
-        private float DrawModsSection(float y, float width, string sectionKey, string sectionLabel, List<CatalogGroup> groups, bool inRaid)
+        private float DrawModsSection(float y, float width, List<CatalogGroup> groups, bool inRaid)
         {
-            bool sectionCollapsed = _groupCollapsed.ContainsKey(sectionKey) && _groupCollapsed[sectionKey];
-            var sectionArrow = sectionCollapsed ? "▸" : "▾";
-
-            if (GUI.Button(new Rect(0, y, width, LineHeight), $"{sectionArrow}  {sectionLabel}", _titleStyle!))
-                _groupCollapsed[sectionKey] = !sectionCollapsed;
-            y += LineHeight + 2f;
-
-            if (sectionCollapsed) return y;
-
+            var s = _s;
             foreach (var group in groups)
             {
                 bool isRequired = group.Tier == "required";
@@ -533,120 +517,115 @@ namespace Convoy
                 bool collapsed = _groupCollapsed.ContainsKey(slug) && _groupCollapsed[slug];
                 var arrow = collapsed ? "▸" : "▾";
 
-                if (GUI.Button(new Rect(IndentWidth, y, IndentWidth, LineHeight), arrow, _headerStyle!))
+                float cardHeight = GroupCardHeight(group.Mods.Count, collapsed);
+                GUI.Box(new Rect(0, y, width, cardHeight), "", s.Card);
+
+                if (GUI.Button(new Rect(s.U(6), y + s.U(4), s.U(24), LineHeight), arrow, s.Icon))
                     _groupCollapsed[slug] = !collapsed;
 
                 if (isRequired)
                 {
-                    GUI.Label(new Rect(IndentWidth * 2, y, width - IndentWidth * 2, LineHeight),
-                        group.Name, _headerStyle!);
+                    GUI.Label(new Rect(s.U(32), y + s.U(4), width - s.U(44), LineHeight),
+                        group.Name, s.GroupHeader);
                 }
                 else
                 {
                     bool groupEnabled = _state.EnabledGroups.Contains(slug);
-                    bool newGroupEnabled = inRaid ? groupEnabled :
-                        GUI.Toggle(new Rect(IndentWidth * 2, y, width - IndentWidth * 2, LineHeight), groupEnabled,
-                            $" {group.Name}");
-                    if (newGroupEnabled != groupEnabled && !inRaid)
+                    if (s.ToggleRow(new Rect(s.U(6), y + s.U(4), width - s.U(12), LineHeight),
+                        groupEnabled, group.Name, enabled: !inRaid, textStyle: s.GroupHeader, indent: s.U(20)))
                     {
-                        if (newGroupEnabled)
-                            _state.EnabledGroups.Add(slug);
-                        else
-                            _state.EnabledGroups.Remove(slug);
+                        if (groupEnabled) _state.EnabledGroups.Remove(slug);
+                        else _state.EnabledGroups.Add(slug);
                         RebuildModChecks();
                         SelectionEdited();
                     }
                 }
-                y += LineHeight;
 
                 if (!collapsed)
                 {
+                    float ry = y + s.U(4) + LineHeight;
+                    bool groupEnabled = _state.EnabledGroups.Contains(slug);
                     foreach (var mod in group.Mods)
                     {
-                        if (isRequired)
+                        if (isRequired || !groupEnabled)
                         {
-                            GUI.Label(new Rect(IndentWidth * 2, y, width - IndentWidth * 2, LineHeight),
-                                $"{mod.Name} v{mod.Version}", _modStyle!);
+                            GUI.Label(new Rect(s.U(46), ry, width - s.U(58), LineHeight),
+                                $"{mod.Name} v{mod.Version}", isRequired ? s.Label : s.Muted);
                         }
                         else
                         {
                             bool isChecked = _modChecked.ContainsKey(mod.Id) && _modChecked[mod.Id];
-                            bool enabled = _state.EnabledGroups.Contains(slug);
-                            if (!enabled)
+                            if (s.ToggleRow(new Rect(s.U(6), ry, width - s.U(12), LineHeight),
+                                isChecked, $"{mod.Name} v{mod.Version}", enabled: !inRaid, indent: s.U(34)))
                             {
-                                GUI.Label(new Rect(IndentWidth * 2, y, width - IndentWidth * 2, LineHeight),
-                                    $"{mod.Name} v{mod.Version}", _modStyle!);
-                            }
-                            else if (inRaid)
-                            {
-                                GUI.Toggle(new Rect(IndentWidth * 2, y, width - IndentWidth * 2, LineHeight),
-                                    isChecked, $" {mod.Name} v{mod.Version}");
-                            }
-                            else
-                            {
-                                bool newChecked = GUI.Toggle(
-                                    new Rect(IndentWidth * 2, y, width - IndentWidth * 2, LineHeight),
-                                    isChecked, $" {mod.Name} v{mod.Version}");
-                                if (newChecked != isChecked)
-                                {
-                                    _modChecked[mod.Id] = newChecked;
-                                    if (newChecked)
-                                        _state.SkippedMods.Remove(mod.Id);
-                                    else
-                                        _state.SkippedMods.Add(mod.Id);
-                                    SelectionEdited();
-                                }
+                                if (isChecked) _state.SkippedMods.Add(mod.Id);
+                                else _state.SkippedMods.Remove(mod.Id);
+                                _modChecked[mod.Id] = !isChecked;
+                                SelectionEdited();
                             }
                         }
-                        y += LineHeight;
+                        ry += LineHeight;
                     }
                 }
-                y += 4f;
+                y += cardHeight + s.U(6);
             }
             return y;
         }
 
         private void DrawSyncButton(float panelX, float top)
         {
-            float buttonWidth = 180f;
-            float buttonX = panelX + (PanelWidth - buttonWidth) / 2f;
+            var s = _s;
             bool inRaid = _isInRaid();
             bool syncing = _isSyncInProgress();
 
             if (inRaid) return;
 
-            float y = top + 8f;
+            float y = top + s.U(6);
 
             if (syncing)
             {
-                GUI.Label(new Rect(buttonX, y, buttonWidth, 32f), "Syncing...", _tabStyle!);
+                GUI.Label(new Rect(panelX, y, PanelWidth, s.U(30)), "Syncing...", s.Tab);
                 return;
             }
 
-            if (GUI.Button(new Rect(buttonX, y, buttonWidth, 28f), "Sync Now"))
+            float buttonWidth = s.U(220);
+            float buttonX = panelX + (PanelWidth - buttonWidth) / 2f;
+
+            if (GUI.Button(new Rect(buttonX, y, buttonWidth, s.U(36)), "Sync Now", s.ButtonAccent))
             {
                 _onSyncRequested();
                 _modsDirty = false;
             }
-            y += 32f;
+            y += s.U(44);
 
-            if (GUI.Button(new Rect(buttonX, y, buttonWidth, 28f), "Redownload Bundles"))
+            float half = (PanelWidth - Padding * 2 - s.U(8)) / 2f;
+            if (GUI.Button(new Rect(panelX + Padding, y, half, s.U(30)), "Redownload Bundles", s.Ghost))
                 _onRedownloadBundles();
-            y += 32f;
-
-            if (GUI.Button(new Rect(buttonX, y, buttonWidth, 28f), "Redownload All Mods"))
+            if (GUI.Button(new Rect(panelX + Padding + half + s.U(8), y, half, s.U(30)), "Redownload All Mods", s.Ghost))
                 _onRedownloadAllMods();
-            y += 32f;
+            y += s.U(38);
+
             if (_activeTab == Tab.Status)
             {
-                if (_startupVerification != null)
-                    _startupVerification.Value = GUI.Toggle(new Rect(panelX + Padding, y, PanelWidth - Padding * 2, 28f),
-                        _startupVerification.Value, "Verify installed files on startup");
-                y += 32f;
+                if (_startupVerification != null && s.ToggleRow(
+                    new Rect(panelX + Padding, y, PanelWidth - Padding * 2, s.U(26)),
+                    _startupVerification.Value, "Verify installed files on startup"))
+                    _startupVerification.Value = !_startupVerification.Value;
+                y += s.U(30);
                 if (_onVerificationRequested != null
-                    && GUI.Button(new Rect(panelX + Padding, y, PanelWidth - Padding * 2, 28f), "Verify installed files now"))
+                    && GUI.Button(new Rect(panelX + Padding, y, PanelWidth - Padding * 2, s.U(30)),
+                        "Verify installed files now", s.Ghost))
                     _onVerificationRequested();
             }
+        }
+
+        // A group card: header row, optional mod rows, and the padding around them.
+        private float GroupCardHeight(int modCount, bool collapsed)
+        {
+            var s = _s;
+            float height = s.U(8) + LineHeight + s.U(8);
+            if (!collapsed) height += modCount * LineHeight + s.U(4);
+            return height;
         }
 
         private float CalculateModListHeight()
@@ -659,11 +638,8 @@ namespace Convoy
             {
                 var modsInGroup = group.Mods.Where(m => installedIds.Contains(m.Id)).ToList();
                 if (modsInGroup.Count == 0) continue;
-                height += LineHeight;
-                var slug = group.Slug;
-                if (!(_groupCollapsed.ContainsKey(slug) && _groupCollapsed[slug]))
-                    height += modsInGroup.Count * LineHeight;
-                height += 4f;
+                bool collapsed = _groupCollapsed.ContainsKey(group.Slug) && _groupCollapsed[group.Slug];
+                height += GroupCardHeight(modsInGroup.Count, collapsed) + _s.U(6);
             }
             return height;
         }
@@ -677,26 +653,20 @@ namespace Convoy
             var optionalGroups = _catalog.Groups.Where(g => g.Tier != "required").ToList();
 
             if (requiredGroups.Count > 0)
-                height += CalculateSectionHeight("__section_required", requiredGroups);
+                height += _s.U(26) + CalculateSectionHeight(requiredGroups);
             if (optionalGroups.Count > 0)
-                height += CalculateSectionHeight("__section_optional", optionalGroups);
+                height += _s.U(26) + CalculateSectionHeight(optionalGroups);
 
             return height;
         }
 
-        private float CalculateSectionHeight(string sectionKey, List<CatalogGroup> groups)
+        private float CalculateSectionHeight(List<CatalogGroup> groups)
         {
-            float height = LineHeight + 2f; // section header
-            if (_groupCollapsed.ContainsKey(sectionKey) && _groupCollapsed[sectionKey])
-                return height;
-
+            float height = 0f;
             foreach (var group in groups)
             {
-                height += LineHeight;
-                var slug = group.Slug;
-                if (!(_groupCollapsed.ContainsKey(slug) && _groupCollapsed[slug]))
-                    height += group.Mods.Count * LineHeight;
-                height += 4f;
+                bool collapsed = _groupCollapsed.ContainsKey(group.Slug) && _groupCollapsed[group.Slug];
+                height += GroupCardHeight(group.Mods.Count, collapsed) + _s.U(6);
             }
             return height;
         }

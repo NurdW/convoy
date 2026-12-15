@@ -8,6 +8,7 @@
 - Retained original backups are optional after successful sync; shared files retain one copy if any selected contributor requests it. Temporary rollback protection remains mandatory even with retained backups off. Configuration, exclusions, private paths and retained-mod protections remain enforced.
 - Opt in to startup installed-file integrity scans using the persistent **Verify installed files on startup** setting in the F9 Status tab or BepInEx configuration. Defaults to off; normal update detection and mandatory download/mutation verification remain enabled.
 - Verify tracked installed files on demand from the Convoy F9 Status tab. Review missing or modified files and explicitly confirm repairs of eligible owned files; configuration and unowned files remain protected. Repair requires an unchanged installed/published revision and a fresh scan.
+- Overhauled the in-game UI: rounded panels with soft drop shadows, card sections, pill tabs, custom checkbox rows with hover, coloured status badges and a sync progress bar. The whole skin is built at the screen's resolution scale, so text stays crisp at any resolution, and its textures now survive raid scene loads.
 
 ### Fixed
 

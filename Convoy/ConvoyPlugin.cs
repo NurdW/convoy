@@ -47,20 +47,15 @@ namespace Convoy
         private float _statusExpiry;
         private Color _statusColor;
 
-        // Cached IMGUI resources
-        private Texture2D? _overlayTex;
-        private Texture2D? _panelBgTex;
-        private GUIStyle? _modalWindowStyle;
-        private GUIStyle? _panelStyle;
-        private GUIStyle? _titleStyle;
-        private GUIStyle? _headerStyle;
-        private GUIStyle? _modStyle;
+        // The visual skin, rebuilt when the screen scale changes.
+        private ConvoySkin? _skin;
 
-        private const float PanelWidth = 500f;
-        private const float PanelMaxHeight = 600f;
-        private const float LineHeight = 26f;
-        private const float Padding = 16f;
-        private const float IndentWidth = 28f;
+        // Layout metrics in real pixels: design sizes scaled to the current screen.
+        private float PanelWidth => _skin!.U(500);
+        private float PanelMaxHeight => _skin!.U(600);
+        private float LineHeight => _skin!.U(26);
+        private float Padding => _skin!.U(16);
+        private float IndentWidth => _skin!.U(28);
         private const int ModalId = 0x436F6E76; // unique window ID
 
         private void Awake()
@@ -482,61 +477,40 @@ namespace Convoy
 
         #region OnGUI
 
-        private void EnsureStyles()
+        private ConvoySkin EnsureSkin()
         {
-            if (_overlayTex == null)
+            if (_skin == null || _skin.NeedsRebuild(Screen.width, Screen.height))
             {
-                _overlayTex = new Texture2D(1, 1);
-                _overlayTex.SetPixel(0, 0, new Color(0, 0, 0, 0.7f));
-                _overlayTex.Apply();
+                _skin?.Dispose();
+                _skin = ConvoySkin.Build(ScreenScale.For(Screen.width, Screen.height));
             }
-            if (_panelBgTex == null)
-            {
-                _panelBgTex = new Texture2D(1, 1);
-                _panelBgTex.SetPixel(0, 0, new Color(0.15f, 0.15f, 0.15f, 0.95f));
-                _panelBgTex.Apply();
-            }
-            if (_modalWindowStyle == null)
-            {
-                _modalWindowStyle = new GUIStyle { normal = { background = _overlayTex } };
-            }
-            if (_panelStyle == null)
-            {
-                _panelStyle = new GUIStyle { normal = { background = _panelBgTex } };
-                _titleStyle = new GUIStyle(GUI.skin.label)
-                {
-                    fontSize = 20, fontStyle = FontStyle.Bold,
-                    alignment = TextAnchor.MiddleCenter,
-                    normal = { textColor = Color.white }
-                };
-                _headerStyle = new GUIStyle(GUI.skin.label)
-                {
-                    fontSize = 14, fontStyle = FontStyle.Bold,
-                    normal = { textColor = new Color(0.9f, 0.9f, 0.9f, 1f) }
-                };
-                _modStyle = new GUIStyle(GUI.skin.label)
-                {
-                    fontSize = 13,
-                    normal = { textColor = new Color(0.8f, 0.8f, 0.8f, 1f) }
-                };
-            }
+            return _skin;
         }
 
         private void OnGUI()
         {
+            var skin = EnsureSkin();
             if (_state == PluginState.RestartRequired ||
                 _state == PluginState.AwaitingConfirmation ||
                 _state == PluginState.Planning ||
                 _state == PluginState.Executing || _state == PluginState.Retry)
             {
-                EnsureStyles();
-                GUI.ModalWindow(ModalId, new Rect(0, 0, Screen.width, Screen.height),
-                    DrawModalContent, "", _modalWindowStyle);
+                var previousSkin = GUI.skin;
+                GUI.skin = skin.GuiSkin;
+                try
+                {
+                    GUI.ModalWindow(ModalId, new Rect(0, 0, Screen.width, Screen.height),
+                        DrawModalContent, "", skin.Overlay);
+                }
+                finally
+                {
+                    GUI.skin = previousSkin;
+                }
                 return;
             }
 
             // Draw the keybind panel (handles its own open/closed state)
-            _panel?.DrawPanel();
+            _panel?.DrawPanel(skin);
 
             // Don't draw status overlay on top of the panel
             if (_panel != null && _panel.IsOpen) return;
@@ -590,56 +564,62 @@ namespace Convoy
 
         private void DrawSyncProgress()
         {
-            const float popupWidth = 400f;
-            const float popupHeight = 156f;
+            var s = _skin!;
+            float popupWidth = s.U(400);
+            float popupHeight = s.U(168);
             float popupX = (Screen.width - popupWidth) / 2f;
             float popupY = (Screen.height - popupHeight) / 2f;
-
-            GUI.Box(new Rect(popupX, popupY, popupWidth, popupHeight), "", _panelStyle);
-            GUI.Label(new Rect(popupX, popupY + Padding, popupWidth, 30f), "Convoy", _titleStyle);
-
-            var msgStyle = new GUIStyle(GUI.skin.label)
-            {
-                fontSize = 14,
-                alignment = TextAnchor.MiddleCenter,
-                wordWrap = true,
-                normal = { textColor = new Color(0.85f, 0.85f, 0.85f, 1f) }
-            };
+            DrawModalPanel(s, popupX, popupY, popupWidth, popupHeight);
+            GUI.Label(new Rect(popupX + Padding, popupY + s.U(10), popupWidth - Padding * 2, s.U(28)), "Convoy", s.Title);
 
             var progress = _state == PluginState.Planning ? _planProgress : _execProgress;
             var progressText = _state == PluginState.Retry ? _retryMessage : progress != null ? FormatProgress(progress) : "Syncing...";
-            GUI.Label(new Rect(popupX + Padding, popupY + 50f, popupWidth - Padding * 2, 50f),
-                progressText, msgStyle);
+            GUI.Label(new Rect(popupX + Padding, popupY + s.U(44), popupWidth - Padding * 2, s.U(44)),
+                progressText, s.ModalText);
+
+            if (_state != PluginState.Retry && progress?.Snapshot() is { } view && view.Planned > 0)
+                s.ProgressBar(new Rect(popupX + Padding, popupY + s.U(96), popupWidth - Padding * 2, s.U(10)),
+                    (float)((view.Received + view.Reused) / (double)view.Planned));
+
+            float buttonY = popupY + popupHeight - s.U(44);
             if (_state == PluginState.Retry)
             {
-                if (GUI.Button(new Rect(popupX + 90f, popupY + 108f, 100f, 32f), "Retry")) _retry?.Invoke();
-                if (GUI.Button(new Rect(popupX + 210f, popupY + 108f, 100f, 32f), "Close")) _state = PluginState.Complete;
+                if (GUI.Button(new Rect(popupX + s.U(90), buttonY, s.U(100), s.U(32)), "Retry", s.Button)) _retry?.Invoke();
+                if (GUI.Button(new Rect(popupX + s.U(210), buttonY, s.U(100), s.U(32)), "Close", s.Ghost)) _state = PluginState.Complete;
             }
-            else if (progress?.Snapshot().CanCancel == true && GUI.Button(new Rect(popupX + 150f, popupY + 108f, 100f, 32f), "Cancel"))
+            else if (progress?.Snapshot().CanCancel == true && GUI.Button(new Rect(popupX + s.U(150), buttonY, s.U(100), s.U(32)), "Cancel", s.Ghost))
                 progress.TryCancel();
+        }
+
+        // Shared modal chrome: a rounded window with a soft drop shadow behind it.
+        private void DrawModalPanel(ConvoySkin s, float x, float y, float width, float height)
+        {
+            float shadow = s.U(24);
+            GUI.Box(new Rect(x - shadow, y - shadow, width + shadow * 2, height + shadow * 2), "", s.Shadow);
+            GUI.Box(new Rect(x, y, width, height), "", s.Window);
         }
 
         private void DrawConfirmation()
         {
             var plan = _plan!;
+            var s = _skin!;
 
-            float innerWidth = PanelWidth - Padding * 2 - 20f;
+            float innerWidth = PanelWidth - Padding * 2 - s.U(20);
             var required = RequiredIds(plan);
-            var label = new GUIStyle(GUI.skin.label) { wordWrap = true };
+            var label = new GUIStyle(s.Label) { wordWrap = true };
             var textWidth = innerWidth - IndentWidth;
             var warningHeight = label.CalcHeight(new GUIContent(WithoutBackupWarning), textWidth);
             var sharedHeight = label.CalcHeight(new GUIContent(SharedBackupNotice), textWidth);
             var pathHeights = plan.Replacements.Select(r => label.CalcHeight(new GUIContent(ReplacementPathLabel(r)), textWidth)).ToArray();
             float contentHeight = CalculateContentHeight(plan, pathHeights, warningHeight, sharedHeight);
-            float titleHeight = 40f;
-            float buttonHeight = 44f;
+            float titleHeight = s.U(44);
+            float buttonHeight = s.U(48);
             float panelHeight = Math.Min(contentHeight + titleHeight + buttonHeight + Padding * 2, PanelMaxHeight);
             float panelX = (Screen.width - PanelWidth) / 2f;
             float panelY = (Screen.height - panelHeight) / 2f;
-            var panelRect = new Rect(panelX, panelY, PanelWidth, panelHeight);
 
-            GUI.Box(panelRect, "", _panelStyle);
-            GUI.Label(new Rect(panelX, panelY + Padding, PanelWidth, 30f), "Convoy Sync", _titleStyle);
+            DrawModalPanel(s, panelX, panelY, PanelWidth, panelHeight);
+            GUI.Label(new Rect(panelX + Padding, panelY + s.U(10), PanelWidth - Padding * 2, s.U(28)), "Convoy Sync", s.Title);
 
             float scrollTop = panelY + Padding + titleHeight;
             float scrollHeight = panelHeight - titleHeight - buttonHeight - Padding * 2;
@@ -664,7 +644,7 @@ namespace Convoy
                 var arrow = collapsed ? "▸" : "▾";
 
                 if (GUI.Button(new Rect(0, y, innerWidth, LineHeight),
-                    $"{arrow}  {first.GroupName}  {tierLabel}", _headerStyle))
+                    $"{arrow}  {first.GroupName}  {tierLabel}", s.GroupHeader))
                 {
                     _groupCollapsed[slug] = !collapsed;
                 }
@@ -681,15 +661,14 @@ namespace Convoy
                         if (first.IsRequired)
                         {
                             GUI.Label(new Rect(IndentWidth, y, innerWidth - IndentWidth, LineHeight),
-                                $"{mod.Name} {mod.Version}  {action}", _modStyle);
+                                $"{mod.Name} {mod.Version}  {action}", s.Label);
                         }
                         else
                         {
                             bool isChecked = _modChecked.ContainsKey(mod.Id) && _modChecked[mod.Id];
-                            bool newChecked = GUI.Toggle(
-                                new Rect(IndentWidth, y, innerWidth - IndentWidth, LineHeight),
-                                isChecked, $" {mod.Name} {mod.Version}  {action}");
-                            _modChecked[mod.Id] = newChecked;
+                            if (s.ToggleRow(new Rect(0, y, innerWidth, LineHeight), isChecked,
+                                $"{mod.Name} {mod.Version}  {action}", indent: IndentWidth))
+                                _modChecked[mod.Id] = !isChecked;
                         }
                         y += LineHeight;
                     }
@@ -703,7 +682,7 @@ namespace Convoy
                 var arrow = collapsed ? "▸" : "▾";
 
                 if (GUI.Button(new Rect(0, y, innerWidth, LineHeight),
-                    $"{arrow}  Removing", _headerStyle))
+                    $"{arrow}  Removing", s.GroupHeader))
                 {
                     _groupCollapsed["__removals"] = !collapsed;
                 }
@@ -714,7 +693,7 @@ namespace Convoy
                     foreach (var mod in plan.Removals)
                     {
                         GUI.Label(new Rect(IndentWidth, y, innerWidth - IndentWidth, LineHeight),
-                            $"{mod.Name} {mod.Version}", _modStyle);
+                            $"{mod.Name} {mod.Version}", s.Label);
                         y += LineHeight;
                     }
                 }
@@ -732,48 +711,41 @@ namespace Convoy
 
             var confirmEnabled = GUI.enabled;
             GUI.enabled = confirmEnabled && !plan.Replacements.Any(r => ReplacementSelectedFromRequired(required, _modChecked, r) && !_replacementChecked.Contains(r));
-            if (GUI.Button(new Rect(buttonStartX, buttonY, buttonWidth, 32f), "Confirm"))
+            if (GUI.Button(new Rect(buttonStartX, buttonY, buttonWidth, 32f), "Confirm", s.ButtonAccent))
                 OnConfirm();
             GUI.enabled = confirmEnabled;
 
-            if (GUI.Button(new Rect(buttonStartX + buttonWidth + buttonSpacing, buttonY, buttonWidth, 32f), "Skip Sync"))
+            if (GUI.Button(new Rect(buttonStartX + buttonWidth + buttonSpacing, buttonY, buttonWidth, 32f), "Skip Sync", s.Ghost))
                 OnSkipSync();
         }
 
         private void DrawRestart()
         {
-            const float popupWidth = 400f;
-            float popupHeight = _replacementNotice == null ? 160f : 200f;
+            var s = _skin!;
+            float popupWidth = s.U(400);
+            float popupHeight = _replacementNotice == null ? s.U(160) : s.U(200);
             float popupX = (Screen.width - popupWidth) / 2f;
             float popupY = (Screen.height - popupHeight) / 2f;
 
-            GUI.Box(new Rect(popupX, popupY, popupWidth, popupHeight), "", _panelStyle);
+            DrawModalPanel(s, popupX, popupY, popupWidth, popupHeight);
 
-            var msgStyle = new GUIStyle(GUI.skin.label)
-            {
-                fontSize = 14,
-                alignment = TextAnchor.MiddleCenter,
-                wordWrap = true,
-                normal = { textColor = new Color(0.85f, 0.85f, 0.85f, 1f) }
-            };
+            GUI.Label(new Rect(popupX + Padding, popupY + s.U(10), popupWidth - Padding * 2, s.U(28)),
+                "Restart Required", s.Title);
+            GUI.Label(new Rect(popupX + Padding, popupY + s.U(44), popupWidth - Padding * 2, s.U(50)),
+                "Mods have been updated. Restart the game for changes to take effect.", s.ModalText);
 
-            GUI.Label(new Rect(popupX, popupY + Padding, popupWidth, 30f),
-                "Restart Required", _titleStyle);
-            GUI.Label(new Rect(popupX + Padding, popupY + 50f, popupWidth - Padding * 2, 50f),
-                "Mods have been updated. Restart the game for changes to take effect.", msgStyle);
-
-            if (_replacementNotice != null && GUI.Button(new Rect(popupX + Padding, popupY + 100f, popupWidth - 2 * Padding, 30f), "Copy original file backup paths"))
+            if (_replacementNotice != null && GUI.Button(new Rect(popupX + Padding, popupY + s.U(100), popupWidth - 2 * Padding, s.U(30)), "Copy original file backup paths", s.Ghost))
                 GUIUtility.systemCopyBuffer = _replacementNotice;
 
-            const float btnWidth = 130f;
-            const float btnSpacing = 20f;
-            float btnY = popupY + popupHeight - 44f;
+            float btnWidth = s.U(130);
+            float btnSpacing = s.U(20);
+            float btnY = popupY + popupHeight - s.U(44);
             float btnStartX = popupX + (popupWidth - btnWidth * 2 - btnSpacing) / 2f;
 
-            if (GUI.Button(new Rect(btnStartX, btnY, btnWidth, 32f), "Restart Now"))
+            if (GUI.Button(new Rect(btnStartX, btnY, btnWidth, s.U(32)), "Restart Now", s.ButtonAccent))
                 Application.Quit();
 
-            if (GUI.Button(new Rect(btnStartX + btnWidth + btnSpacing, btnY, btnWidth, 32f), "Continue Anyway"))
+            if (GUI.Button(new Rect(btnStartX + btnWidth + btnSpacing, btnY, btnWidth, s.U(32)), "Continue Anyway", s.Ghost))
             {
                 ShowStatus("Convoy: mods updated — restart required", Color.yellow, 20f);
                 _state = PluginState.Complete;
@@ -809,20 +781,24 @@ namespace Convoy
             var active = ReplacementSelectedFromRequired(required, _modChecked, replacement);
             var guiEnabled = GUI.enabled;
             GUI.enabled = guiEnabled && active;
+            var s = _skin!;
             var pathText = ReplacementPathLabel(replacement);
             GUI.Label(new Rect(IndentWidth, y, textWidth, pathHeight), pathText, label);
             y += pathHeight;
-            var approved = GUI.Toggle(new Rect(0, y, width, LineHeight), _replacementChecked.Contains(replacement),
-                "Overwrite this local file");
-            if (approved && active) _replacementChecked.Add(replacement);
-            else _replacementChecked.Remove(replacement);
-            y += LineHeight;
-            var keepBackup = GUI.Toggle(new Rect(0, y, width, LineHeight), !_replacementWithoutBackup.Contains(replacement),
-                "Keep a backup of the original");
-            if (active)
+            bool wasApproved = _replacementChecked.Contains(replacement);
+            if (active && s.ToggleRow(new Rect(0, y, width, LineHeight), wasApproved, "Overwrite this local file"))
             {
-                if (keepBackup) _replacementWithoutBackup.Remove(replacement);
-                else _replacementWithoutBackup.Add(replacement);
+                if (wasApproved) _replacementChecked.Remove(replacement);
+                else _replacementChecked.Add(replacement);
+            }
+            else if (!active) _replacementChecked.Remove(replacement);
+            y += LineHeight;
+            bool keepBackup = !_replacementWithoutBackup.Contains(replacement);
+            if (active && s.ToggleRow(new Rect(0, y, width, LineHeight), keepBackup, "Keep a backup of the original"))
+            {
+                if (keepBackup) _replacementWithoutBackup.Add(replacement);
+                else _replacementWithoutBackup.Remove(replacement);
+                keepBackup = !keepBackup;
             }
             y += LineHeight;
             if (!keepBackup) GUI.Label(new Rect(IndentWidth, y, textWidth, warningHeight), WithoutBackupWarning, label);
