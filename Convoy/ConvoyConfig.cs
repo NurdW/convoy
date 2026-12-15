@@ -22,7 +22,7 @@ namespace Convoy
             _spoolMaxBytes = config.Bind("Convoy", "Spool Max Bytes", TransferSpool.DefaultMaxBytes,
                 "Maximum bytes for the private transfer cache (rollback is budgeted separately).");
             PanelKeybind = _config.Bind("Convoy", "Panel Keybind",
-                new KeyboardShortcut(KeyCode.F10),
+                new KeyboardShortcut(KeyCode.F9),
                 "Keybind to toggle the Convoy panel");
         }
 

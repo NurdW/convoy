@@ -3096,7 +3096,7 @@ internal static class Program
             type.GetField("_panel", flags)!.SetValue(plugin, panel);
             var before = ReadState();
             var start = type.GetMethod("StartVerification", flags);
-            Check(start != null, "F10 verification dispatch missing");
+            Check(start != null, "F9 verification dispatch missing");
             start!.Invoke(plugin, null);
             var thread = (Thread)type.GetField("_planThread", flags)!.GetValue(plugin)!;
             Check(thread.Join(8000), "verification worker did not finish");
