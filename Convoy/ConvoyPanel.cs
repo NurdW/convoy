@@ -350,6 +350,14 @@ namespace Convoy
 
         private bool VerificationEditable() => !_isInRaid() && !_isSyncInProgress();
 
+        // ToggleRow reports the click, not the resulting checkbox state: membership must flip
+        // only on the clicked frame, or the frames between clicks would clear the selection.
+        internal static void ToggleRepairSelection(HashSet<string> selected, string path, bool clicked)
+        {
+            if (!clicked) return;
+            if (!selected.Remove(path)) selected.Add(path);
+        }
+
         private float DrawVerification(float y, float width)
         {
             if (_verification == null) return y;
@@ -375,11 +383,8 @@ namespace Convoy
             {
                 var selected = _repairSelected.Contains(issue.Path);
                 if (editable && issue.CanRepair && !_confirmVerificationRepair)
-                {
-                    if (s.ToggleRow(new Rect(rx, ry, rw, LineHeight), selected, issue.Path, textStyle: s.Value))
-                        _repairSelected.Add(issue.Path);
-                    else _repairSelected.Remove(issue.Path);
-                }
+                    ToggleRepairSelection(_repairSelected, issue.Path,
+                        s.ToggleRow(new Rect(rx, ry, rw, LineHeight), selected, issue.Path, textStyle: s.Value));
                 else s.ToggleRow(new Rect(rx, ry, rw, LineHeight), selected, issue.Path, enabled: false, textStyle: s.Value);
                 ry += LineHeight;
                 GUI.Label(new Rect(rx + s.U(26), ry, rw - s.U(26), LineHeight),
@@ -486,30 +491,28 @@ namespace Convoy
         private void DrawModsTabContent(float width, bool inRaid)
         {
             if (_catalog == null) return;
-            var s = _s;
             float y = 0f;
 
             var requiredGroups = _catalog.Groups.Where(g => g.Tier == "required").OrderBy(g => g.Name).ToList();
             var optionalGroups = _catalog.Groups.Where(g => g.Tier != "required").OrderBy(g => g.Name).ToList();
 
             if (requiredGroups.Count > 0)
-            {
-                GUI.Label(new Rect(0, y, width, s.U(22)), "REQUIRED", s.SectionHeader);
-                y += s.U(26);
-                y = DrawModsSection(y, width, requiredGroups, inRaid);
-            }
+                y = DrawModsSection(y, width, "__section_required", "REQUIRED", requiredGroups, inRaid);
 
             if (optionalGroups.Count > 0)
-            {
-                GUI.Label(new Rect(0, y, width, s.U(22)), "OPTIONAL", s.SectionHeader);
-                y += s.U(26);
-                y = DrawModsSection(y, width, optionalGroups, inRaid);
-            }
+                y = DrawModsSection(y, width, "__section_optional", "OPTIONAL", optionalGroups, inRaid);
         }
 
-        private float DrawModsSection(float y, float width, List<CatalogGroup> groups, bool inRaid)
+        private float DrawModsSection(float y, float width, string sectionKey, string sectionLabel, List<CatalogGroup> groups, bool inRaid)
         {
             var s = _s;
+            bool sectionCollapsed = _groupCollapsed.ContainsKey(sectionKey) && _groupCollapsed[sectionKey];
+            var sectionArrow = sectionCollapsed ? "▸" : "▾";
+            if (GUI.Button(new Rect(0, y, width, s.U(22)), $"{sectionArrow}  {sectionLabel}", s.SectionHeader))
+                _groupCollapsed[sectionKey] = !sectionCollapsed;
+            y += s.U(26);
+            if (sectionCollapsed) return y;
+
             foreach (var group in groups)
             {
                 bool isRequired = group.Tier == "required";
@@ -653,16 +656,18 @@ namespace Convoy
             var optionalGroups = _catalog.Groups.Where(g => g.Tier != "required").ToList();
 
             if (requiredGroups.Count > 0)
-                height += _s.U(26) + CalculateSectionHeight(requiredGroups);
+                height += CalculateSectionHeight("__section_required", requiredGroups);
             if (optionalGroups.Count > 0)
-                height += _s.U(26) + CalculateSectionHeight(optionalGroups);
+                height += CalculateSectionHeight("__section_optional", optionalGroups);
 
             return height;
         }
 
-        private float CalculateSectionHeight(List<CatalogGroup> groups)
+        private float CalculateSectionHeight(string sectionKey, List<CatalogGroup> groups)
         {
-            float height = 0f;
+            float height = _s.U(26);
+            if (_groupCollapsed.ContainsKey(sectionKey) && _groupCollapsed[sectionKey])
+                return height;
             foreach (var group in groups)
             {
                 bool collapsed = _groupCollapsed.ContainsKey(group.Slug) && _groupCollapsed[group.Slug];

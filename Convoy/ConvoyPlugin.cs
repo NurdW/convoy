@@ -779,14 +779,15 @@ namespace Convoy
         {
             var textWidth = width - IndentWidth;
             var active = ReplacementSelectedFromRequired(required, _modChecked, replacement);
-            var guiEnabled = GUI.enabled;
-            GUI.enabled = guiEnabled && active;
             var s = _skin!;
             var pathText = ReplacementPathLabel(replacement);
             GUI.Label(new Rect(IndentWidth, y, textWidth, pathHeight), pathText, label);
             y += pathHeight;
+            // Inactive conflicts keep their controls visible but disabled, as before the skin
+            // rewrite. Approval enforcement stays independent of rendering: an inactive conflict
+            // is never approved, even if it was approved while active.
             bool wasApproved = _replacementChecked.Contains(replacement);
-            if (active && s.ToggleRow(new Rect(0, y, width, LineHeight), wasApproved, "Overwrite this local file"))
+            if (s.ToggleRow(new Rect(0, y, width, LineHeight), wasApproved, "Overwrite this local file", enabled: active))
             {
                 if (wasApproved) _replacementChecked.Remove(replacement);
                 else _replacementChecked.Add(replacement);
@@ -794,7 +795,7 @@ namespace Convoy
             else if (!active) _replacementChecked.Remove(replacement);
             y += LineHeight;
             bool keepBackup = !_replacementWithoutBackup.Contains(replacement);
-            if (active && s.ToggleRow(new Rect(0, y, width, LineHeight), keepBackup, "Keep a backup of the original"))
+            if (s.ToggleRow(new Rect(0, y, width, LineHeight), keepBackup, "Keep a backup of the original", enabled: active))
             {
                 if (keepBackup) _replacementWithoutBackup.Add(replacement);
                 else _replacementWithoutBackup.Remove(replacement);
@@ -804,7 +805,6 @@ namespace Convoy
             if (!keepBackup) GUI.Label(new Rect(IndentWidth, y, textWidth, warningHeight), WithoutBackupWarning, label);
             y += warningHeight;
             GUI.Label(new Rect(IndentWidth, y, textWidth, sharedHeight), SharedBackupNotice, label);
-            GUI.enabled = guiEnabled;
             return y + sharedHeight + 8f;
         }
 

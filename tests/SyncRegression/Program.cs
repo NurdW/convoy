@@ -110,6 +110,23 @@ internal static class Program
         Check((string?)method.Invoke(null, new object?[] { recovery }) == recovery, "copy omitted recovery mappings");
     }
 
+    private static void RepairSelectionPolicy()
+    {
+        var method = typeof(ConvoyPanel).GetMethod("ToggleRepairSelection", BindingFlags.Static | BindingFlags.NonPublic);
+        Check(method != null, "missing repair selection policy");
+        var selected = new HashSet<string>(StringComparer.Ordinal);
+        method!.Invoke(null, new object[] { selected, "a", false });
+        Check(selected.Count == 0, "un-clicked frame added a repair selection");
+        method.Invoke(null, new object[] { selected, "a", true });
+        Check(selected.SetEquals(new[] { "a" }), "click did not select repair target");
+        method.Invoke(null, new object[] { selected, "a", false });
+        Check(selected.SetEquals(new[] { "a" }), "un-clicked frame cleared repair selection");
+        method.Invoke(null, new object[] { selected, "b", false });
+        Check(selected.SetEquals(new[] { "a" }), "un-clicked frame on another row changed selection");
+        method.Invoke(null, new object[] { selected, "a", true });
+        Check(selected.Count == 0, "click on selected row did not deselect");
+    }
+
     private static void ConfirmationReset()
     {
         var candidate = ConfirmationCandidate();
@@ -154,6 +171,7 @@ internal static class Program
             ("excluded migration proof priority", g => g.ExcludedLineage("proof")),
             ("excluded migration legacy priority", g => g.ExcludedLineage("legacy")),
             ("status recovery copy policy", g => RecoveryCopyPolicy()),
+            ("repair selection toggle persistence", g => RepairSelectionPolicy()),
             ("confirmation required install consent", g => ConfirmationSelection("install")),
             ("confirmation required update consent", g => ConfirmationSelection("update")),
             ("confirmation optional selection consent", g => ConfirmationSelection("optional")),

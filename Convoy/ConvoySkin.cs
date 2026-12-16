@@ -145,6 +145,8 @@ namespace Convoy
             Card.padding = Pad(12);
             SectionHeader = Text(11, MutedColor, FontStyle.Bold);
             SectionHeader.padding = Pad(4);
+            SectionHeader.hover.textColor = Color.white;
+            SectionHeader.hover.background = hoverTex;
             GroupHeader = Text(14, Accent, FontStyle.Bold);
             GroupHeader.padding = Pad(6);
             GroupHeader.border = Border(6);
