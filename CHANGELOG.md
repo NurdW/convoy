@@ -6,14 +6,15 @@
 
 - Review normal-sync file ownership conflicts on required installs/updates and selected optional mods with separate per-file **Overwrite this local file** (default off) and **Keep a backup of the original** (default on) controls. Choices reset for each fresh plan; approved writes become Convoy-owned, while matching pre-existing unowned files are not adopted.
 - Retained original backups are optional after successful sync; shared files retain one copy if any selected contributor requests it. Temporary rollback protection remains mandatory even with retained backups off. Configuration, exclusions, private paths and retained-mod protections remain enforced.
-- Opt in to startup installed-file integrity scans using the persistent **Verify installed files on startup** setting in the F10 Status tab or BepInEx configuration. Defaults to off; normal update detection and mandatory download/mutation verification remain enabled.
-- Verify tracked installed files on demand from the Convoy F10 Status tab. Review missing or modified files and explicitly confirm repairs of eligible owned files; configuration and unowned files remain protected. Repair requires an unchanged installed/published revision and a fresh scan.
+- Opt in to startup installed-file integrity scans using the persistent **Verify installed files on startup** setting in the F9 Status tab or BepInEx configuration. Defaults to off; normal update detection and mandatory download/mutation verification remain enabled.
+- Verify tracked installed files on demand from the Convoy F9 Status tab. Review missing or modified files and explicitly confirm repairs of eligible owned files; configuration and unowned files remain protected. Repair requires an unchanged installed/published revision and a fresh scan.
+- Overhauled the in-game UI: rounded panels with soft drop shadows, card sections, pill tabs, custom checkbox rows with hover, coloured status badges and a sync progress bar. The whole skin is built at the screen's resolution scale, so text stays crisp at any resolution, and its textures now survive raid scene loads.
 
 ### Fixed
 
 - Reject replayed overwrite approvals unless their exact identity was offered by the captured plan, and reject duplicate or unused approvals before mutation.
 - Preserve excluded-file current ownership evidence when its contributor changes: retain the survivor's own record or select one intact prior record deterministically. If no surviving contributor advertises the path, including when the last contributor drops it without changing version, leave its bytes untouched but stop tracking it.
-- Make original recovery paths copyable from the F10 Status panel, including bundle-only updates and multiple backups.
+- Make original recovery paths copyable from the F9 Status panel, including bundle-only updates and multiple backups.
 - Preserve files that appear at previously missing destinations after the final sync check instead of backing them up and overwriting them during apply.
 - Keep preserved or legacy configuration records from blocking verification repair of otherwise-current non-configuration files.
 
